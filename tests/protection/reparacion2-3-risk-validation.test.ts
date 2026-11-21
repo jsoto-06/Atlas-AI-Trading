@@ -113,6 +113,7 @@ describe('VALIDACIÓN ADICIONAL DE REPARACIONES 2 Y 3 — Auditoría y Tests de 
 
       // Registrar protección en manager
       protectionManager.registerProtection({
+        positionId: 101,
         symbol: 'BTC/USDT',
         exchange: 'kraken',
         side: 'LONG',
@@ -252,6 +253,7 @@ describe('VALIDACIÓN ADICIONAL DE REPARACIONES 2 Y 3 — Auditoría y Tests de 
       });
 
       protectionManager.registerProtection({
+        positionId: 201,
         symbol: 'BTC/USDT',
         exchange: 'kraken',
         side: 'LONG',
@@ -299,6 +301,7 @@ describe('VALIDACIÓN ADICIONAL DE REPARACIONES 2 Y 3 — Auditoría y Tests de 
       });
 
       protectionManager.registerProtection({
+        positionId: 301,
         symbol: 'BTC/USDT',
         exchange: 'kraken',
         side: 'LONG',
@@ -414,10 +417,12 @@ describe('VALIDACIÓN ADICIONAL DE REPARACIONES 2 Y 3 — Auditoría y Tests de 
         score: 75,
         confidence: 0.85,
         data: { final_decision: 'BUY' },
+        justification: 'Supervised consensus strongly bullish',
         timestamp: Date.now()
       });
 
       protectionManager.registerProtection({
+        positionId: 401,
         symbol: 'BTC/USDT',
         exchange: 'kraken',
         side: 'LONG',

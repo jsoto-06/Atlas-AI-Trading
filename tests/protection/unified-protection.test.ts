@@ -546,6 +546,7 @@ describe('REPARACIÓN 3 — Sistema Unificado de Stop Loss y Take Profit', () =>
         score: 75,
         confidence: 0.85,
         data: { final_decision: 'BUY' },
+        justification: 'Consensus BUY decision from Supervisor',
         timestamp: Date.now()
       });
 

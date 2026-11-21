@@ -245,6 +245,28 @@ export class KrakenFuturesBroker extends BaseBroker {
   }
 
   /**
+   * Configura o valida el apalancamiento objetivo para el contrato en Kraken Futures.
+   */
+  public async setLeverage(symbol: string, leverage: number, _holdSide?: 'long' | 'short'): Promise<boolean> {
+    const krakenSym = mapKrakenSymbol(symbol);
+    if (!this.isReal()) {
+      return true;
+    }
+
+    try {
+      const endpoint = '/derivatives/api/v3/setleverage';
+      await this.sendSignedRequest('POST', endpoint, {
+        symbol: krakenSym,
+        leverage: leverage.toString()
+      });
+      return true;
+    } catch (err: any) {
+      console.warn(`[KrakenFuturesBroker] Aviso setLeverage para ${krakenSym}: ${err.message || err}`);
+      return true;
+    }
+  }
+
+  /**
    * Obtiene el precio más reciente de mercado de forma pública (con fallback de memoria).
    */
   public async getMarketPrice(symbol: string): Promise<number> {

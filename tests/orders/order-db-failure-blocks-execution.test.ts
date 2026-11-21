@@ -9,6 +9,8 @@ describe('CRITICAL 1 — Fail-Closed DB Persistence Failure Blocks Execution', (
   let orderManager: OrderManager;
 
   beforeEach(() => {
+    process.env.NODE_ENV = 'test';
+    process.env.STRICT_DB_PERSISTENCE = 'true';
     broker = new BitgetBroker();
     orderManager = new OrderManager(broker);
     vi.restoreAllMocks();
