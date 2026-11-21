@@ -12,6 +12,7 @@ export const users = pgTable('users', {
 // Relationships for Users Table
 export const usersRelations = relations(users, ({ many }) => ({
   trades: many(trades),
+  positions: many(positions),
   settings: many(settings),
 }));
 
@@ -79,9 +80,21 @@ export const trades = pgTable('trades', {
   entryTime: timestamp('entry_time').defaultNow().notNull(),
   exitTime: timestamp('exit_time'),
   createdAt: timestamp('created_at').defaultNow().notNull(),
+  clientOid: text('client_oid'),
+  positionId: integer('position_id'),
+  contracts: numeric('contracts', { precision: 20, scale: 8 }),
+  nominal: numeric('nominal', { precision: 20, scale: 8 }),
+  margin: numeric('margin', { precision: 20, scale: 8 }),
+  grossPnl: numeric('gross_pnl', { precision: 20, scale: 8 }),
+  fee: numeric('fee', { precision: 20, scale: 8 }),
+  funding: numeric('funding', { precision: 20, scale: 8 }).default('0'),
+  netPnl: numeric('net_pnl', { precision: 20, scale: 8 }),
+  closeReason: text('close_reason'),
 }, (table) => [
   index('trades_user_status_idx').on(table.userId, table.status),
-  index('trades_symbol_status_idx').on(table.symbol, table.status)
+  index('trades_symbol_status_idx').on(table.symbol, table.status),
+  index('trades_client_oid_idx').on(table.clientOid),
+  index('trades_position_id_idx').on(table.positionId)
 ]);
 
 // Relationships for Trades Table
@@ -175,6 +188,7 @@ export const orders = pgTable('orders', {
   id: serial('id').primaryKey(),
   clientOid: text('client_oid').notNull().unique(),
   symbol: text('symbol').notNull(),
+  exchange: text('exchange').default('kraken'),
   side: text('side').notNull(), // "BUY" or "SELL"
   orderType: text('order_type').default('MARKET').notNull(),
   size: numeric('size', { precision: 20, scale: 8 }).notNull(),
@@ -185,6 +199,8 @@ export const orders = pgTable('orders', {
   cycleId: text('cycle_id'),
   retryCount: integer('retry_count').default(0).notNull(),
   exchangeOrderId: text('exchange_order_id'),
+  fillPrice: numeric('fill_price', { precision: 20, scale: 8 }),
+  fee: numeric('fee', { precision: 20, scale: 8 }),
   errorDetails: text('error_details'),
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
@@ -193,6 +209,53 @@ export const orders = pgTable('orders', {
   index('orders_status_idx').on(table.status),
   index('orders_symbol_status_idx').on(table.symbol, table.status)
 ]);
+
+// 12. Positions Table (Active and historical market exposure per exchange)
+export const positions = pgTable('positions', {
+  id: serial('id').primaryKey(),
+  userId: integer('user_id')
+    .references(() => users.id)
+    .notNull(),
+  symbol: text('symbol').notNull(),
+  exchange: text('exchange').default('kraken').notNull(),
+  side: text('side').notNull(), // "LONG" or "SHORT"
+  status: text('status').default('OPEN').notNull(), // "OPEN", "CLOSED"
+  contracts: numeric('contracts', { precision: 20, scale: 8 }).notNull(),
+  quantity: numeric('quantity', { precision: 20, scale: 8 }).notNull(),
+  nominal: numeric('nominal', { precision: 20, scale: 8 }).notNull(),
+  margin: numeric('margin', { precision: 20, scale: 8 }).notNull(),
+  leverage: integer('leverage').default(10).notNull(),
+  entryPrice: numeric('entry_price', { precision: 20, scale: 8 }).notNull(),
+  exitPrice: numeric('exit_price', { precision: 20, scale: 8 }),
+  stopLoss: numeric('stop_loss', { precision: 20, scale: 8 }),
+  takeProfit: numeric('take_profit', { precision: 20, scale: 8 }),
+  unrealizedPnl: numeric('unrealized_pnl', { precision: 20, scale: 8 }).default('0'),
+  realizedPnl: numeric('realized_pnl', { precision: 20, scale: 8 }).default('0'),
+  clientOid: text('client_oid'),
+  closeReason: text('close_reason'),
+  protectionStatus: text('protection_status').default('UNPROTECTED'), // "PROTECTED", "PARTIALLY_PROTECTED", "UNPROTECTED", "UNKNOWN"
+  protectionMethod: text('protection_method').default('ATR_DYNAMIC'), // "ATR_DYNAMIC", "FIXED_RISK_RATIO", "MANUAL"
+  slOrderId: text('sl_order_id'),
+  tpOrderId: text('tp_order_id'),
+  lastProtectionValidation: timestamp('last_protection_validation'),
+  openedAt: timestamp('opened_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  closedAt: timestamp('closed_at'),
+}, (table) => [
+  index('positions_symbol_status_idx').on(table.symbol, table.status),
+  index('positions_exchange_status_idx').on(table.exchange, table.status),
+  index('positions_client_oid_idx').on(table.clientOid),
+  index('positions_protection_status_idx').on(table.protectionStatus),
+]);
+
+export const positionsRelations = relations(positions, ({ one, many }) => ({
+  user: one(users, {
+    fields: [positions.userId],
+    references: [users.id],
+  }),
+  trades: many(trades),
+}));
+
 
 
 

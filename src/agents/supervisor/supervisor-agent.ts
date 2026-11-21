@@ -7,6 +7,7 @@ import { BaseAgent } from '../base-agent.ts';
 import { AgentName, AgentAssessment } from '../../types.ts';
 import { SupervisorAnalystOutput, SupervisorFinalDecision } from './types.ts';
 import { GoogleGenAI, Type } from '@google/genai';
+import { MarketDataFactory } from '../../providers/market-data-factory.ts';
 
 let aiInstance: GoogleGenAI | null = null;
 
@@ -132,7 +133,11 @@ export class SupervisorAgent extends BaseAgent {
         pesosAdaptados['TechnicalAnalyst'] = pesosAdaptados['TechnicalAnalyst'] * 0.5; // De 0.15 a 0.075
       }
 
-      // 3. Evaluar analistas activos en el Blackboard y filtrar por confianza (Robustez anti-nulos)
+      // 3. Evaluar analistas activos en el Blackboard con verificación de coherencia temporal y de exchange
+      const activeExchange = MarketDataFactory.getActiveExchange();
+      const verifiedAgents: string[] = [];
+      const discardedAgents: Array<{ name: string; reason: string }> = [];
+
       const agentesEvaluados: Array<{ name: AgentName; score: number; confidence: number; justification: string }> = [];
       let sumaPesosRaw = 0;
       const pesosPreliminares: Record<string, number> = {};
@@ -146,8 +151,27 @@ export class SupervisorAgent extends BaseAgent {
 
         if (assessmentSlot && assessmentSlot.value) {
           const ass = assessmentSlot.value;
+          const meta = ass.data?.metadata;
+
+          // Verificación de trazabilidad y compatibilidad de exchange
+          if (meta) {
+            if (meta.exchange && meta.exchange !== activeExchange) {
+              console.warn(`[SupervisorAgent] Descartando evaluación de ${name}: Exchange discordante (${meta.exchange} !== ${activeExchange}).`);
+              discardedAgents.push({ name, reason: `Exchange discordante: ${meta.exchange} !== ${activeExchange}` });
+              pesosPreliminares[name] = 0;
+              continue;
+            }
+            if (meta.validationStatus && meta.validationStatus !== 'VALID') {
+              console.warn(`[SupervisorAgent] Descartando evaluación de ${name}: Estado de validación no válido (${meta.validationStatus}).`);
+              discardedAgents.push({ name, reason: `Estado de validación: ${meta.validationStatus}` });
+              pesosPreliminares[name] = 0;
+              continue;
+            }
+          }
+
           // Si el agente está caído, su confianza es 0, o ha expirado, no suma peso
           if (ass.confidence > 0) {
+            verifiedAgents.push(name);
             agentesEvaluados.push({
               name,
               score: ass.score,
@@ -161,6 +185,7 @@ export class SupervisorAgent extends BaseAgent {
             sumaPesosRaw += pesoModuladoPorConfianza;
           } else {
             console.warn(`[SupervisorAgent] Ignorando agente ${name} debido a confianza de cero o degradación.`);
+            discardedAgents.push({ name, reason: 'Confianza cero o degradación' });
             pesosPreliminares[name] = 0;
           }
         } else {
@@ -324,7 +349,13 @@ Reglas Ejecutivas de Decisión:
         final_decision,
         weight_distribution,
         confidence_level,
-        justificacion_cognitiva
+        justificacion_cognitiva,
+        activeExchange,
+        crossExchangeAudit: {
+          expectedExchange: activeExchange,
+          verifiedAgents,
+          discardedAgents
+        }
       };
 
       // 8. Escribir al Blackboard de forma reactiva

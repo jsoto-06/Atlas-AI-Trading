@@ -504,7 +504,14 @@ export const telemetryRoutes: FastifyPluginAsync = async (fastify: FastifyInstan
                 quantity: { type: 'number' },
                 entryPrice: { type: 'number' },
                 unrealizedPnl: { type: 'number' },
-                leverage: { type: 'number' }
+                leverage: { type: 'number' },
+                stopLoss: { type: ['number', 'null'] },
+                takeProfit: { type: ['number', 'null'] },
+                protectionStatus: { type: 'string' },
+                protectionMethod: { type: 'string' },
+                lastValidated: { type: ['number', 'null'] },
+                slOrderId: { type: ['string', 'null'] },
+                tpOrderId: { type: ['string', 'null'] }
               },
               additionalProperties: true
             },
@@ -548,20 +555,27 @@ export const telemetryRoutes: FastifyPluginAsync = async (fastify: FastifyInstan
       }
 
       // Consultar Posición Activa en el broker activo
-      let bitgetPosition: any = null;
+      let activePositionInfo: any = null;
       try {
         const pos = await broker.getPosition('BTC/USDT');
         if (pos && Math.abs(pos.size) > 0) {
           const side = pos.holdSide
             ? (pos.holdSide.toLowerCase() === 'short' ? 'SHORT' : 'LONG')
             : (pos.size > 0 ? 'LONG' : 'SHORT');
-          bitgetPosition = {
+          activePositionInfo = {
             symbol: 'BTC/USDT',
             side,
             quantity: Math.abs(pos.size),
             entryPrice: pos.entryPrice,
             unrealizedPnl: Number((pos.unrealizedPnl || 0).toFixed(2)),
-            leverage: 10
+            leverage: 10,
+            stopLoss: pos.stopLoss ?? null,
+            takeProfit: pos.takeProfit ?? null,
+            protectionStatus: pos.protectionStatus ?? 'UNPROTECTED',
+            protectionMethod: pos.protectionMethod ?? 'ATR_DYNAMIC',
+            lastValidated: pos.lastValidated ?? null,
+            slOrderId: pos.slOrderId ?? null,
+            tpOrderId: pos.tpOrderId ?? null
           };
         }
       } catch (e) {
@@ -573,7 +587,7 @@ export const telemetryRoutes: FastifyPluginAsync = async (fastify: FastifyInstan
         demo: demoBalance,
         real: realBalance,
         activeMode: isReal ? 'real' : 'demo',
-        position: bitgetPosition,
+        position: activePositionInfo,
         timestamp: Date.now()
       };
     } catch (error: any) {

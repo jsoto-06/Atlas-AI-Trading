@@ -6,8 +6,18 @@
 import crypto from 'crypto';
 import { BaseBroker } from './base-broker.ts';
 import { OrderRequest, ExecutionResult } from '../types.ts';
-import { ExchangeId } from './types.ts';
+import {
+  ExchangeId,
+  PositionInfo,
+  ProtectiveOrderRequest,
+  ProtectiveOrdersResult,
+  ProtectiveOrderIds,
+  ProtectiveCancellationResult,
+  PositionQueryResult
+} from './types.ts';
 import { mapSymbol, getProductType } from './bitget-utils.ts';
+import { PositionProtectionManager } from '../protection/position-protection-manager.ts';
+import { ProtectionStatus } from '../protection/types.ts';
 
 /**
  * Adaptador de Corretaje Oficial para Bitget (BitgetBroker).
@@ -268,6 +278,38 @@ export class BitgetBroker extends BaseBroker {
     const resultadoReintentos = await this.runWithExponentialBackoff(transaccion);
 
     if (resultadoReintentos.exito && resultadoReintentos.resultado) {
+      // Configurar órdenes protectoras si se proporcionaron SL o TP
+      if (request.stopLoss || request.takeProfit) {
+        try {
+          const protResult = await this.setupProtectiveOrders({
+            symbol: request.simbolo,
+            side: request.lado,
+            contracts: resultadoReintentos.resultado.tamanoEjecutado || 1,
+            stopLoss: request.stopLoss || 0,
+            takeProfit: request.takeProfit || 0,
+            clientOid: clientOrderId
+          });
+
+          await PositionProtectionManager.getInstance().registerProtection({
+            positionId: resultadoReintentos.resultado.orderId || clientOrderId,
+            exchange: 'bitget',
+            symbol: request.simbolo,
+            side: request.lado === 'BUY' ? 'LONG' : 'SHORT',
+            entryPrice: resultadoReintentos.resultado.precioEjecutado || 0,
+            stopLoss: request.stopLoss || 0,
+            takeProfit: request.takeProfit || 0,
+            calculationMethod: 'ATR_DYNAMIC',
+            timestamp: Date.now(),
+            status: protResult.status,
+            lastValidated: Date.now(),
+            slOrderId: protResult.slOrderId,
+            tpOrderId: protResult.tpOrderId
+          });
+        } catch (protErr: any) {
+          console.error(`[BitgetBroker] Error al registrar protección: ${protErr.message || protErr}`);
+        }
+      }
+
       return {
         ...resultadoReintentos.resultado,
         reintentosRealizados: resultadoReintentos.intentos - 1
@@ -348,27 +390,27 @@ export class BitgetBroker extends BaseBroker {
 
 
   /**
-   * Consulta el tamaño y PnL no realizado de posiciones activas en Bitget (Demo o Real).
+   * Consulta y verifica fehacientemente la posición en Bitget, distinguiendo fallo de red de cuenta plana.
    */
-  public async getPosition(symbol: string): Promise<{ size: number; entryPrice: number; unrealizedPnl: number; holdSide?: string; rawSymbol?: string; marginCoin?: string } | null> {
+  public async getVerifiedPosition(symbol: string): Promise<PositionQueryResult> {
     try {
       const mappedSymbol = this.mapSymbol(symbol);
       const isReal = process.env.BITGET_MODO_REAL === 'true';
       const targetProductType = this.getProductType();
       console.log(`[BitgetBroker] [GET /api/v2/mix/position/all-position] Recuperando posición activa (${isReal ? 'Real' : 'Demo'}) para: ${mappedSymbol}`);
-      
+
       const positions = await this.sendRequest('GET', '/api/v2/mix/position/all-position', { productType: targetProductType });
-      
-      if (Array.isArray(positions) && positions.length > 0) {
+
+      if (Array.isArray(positions)) {
         const matched = positions.find((pos: any) => {
           const posSym = (pos.symbol || pos.instId || pos.symbolId || '').toUpperCase();
           const targetSym = mappedSymbol.toUpperCase();
-          
+
           // Mapeo flexible de símbolo (SBTCSUSDT vs SBTCSUSDT_SUMCBL vs BTCUSDT)
           const cleanPos = posSym.replace(/[^A-Z0-9]/g, '');
           const cleanTarget = targetSym.replace(/[^A-Z0-9]/g, '');
           const isSymbolMatch = cleanPos === cleanTarget || cleanPos.includes(cleanTarget) || cleanTarget.includes(cleanPos);
-          
+
           // Mapeo flexible de tamaño de posición (total, holdAmount, available, size, totalHold, openDelegate, marginSize)
           const rawVal = pos.total ?? pos.holdAmount ?? pos.available ?? pos.size ?? pos.totalHold ?? pos.holdSize ?? pos.marginSize ?? '0';
           const sizeVal = parseFloat(rawVal);
@@ -384,22 +426,61 @@ export class BitgetBroker extends BaseBroker {
           const holdSideStr = (matched.holdSide || matched.posSide || matched.side || 'long').toLowerCase();
           const isShort = holdSideStr === 'short' || holdSideStr === 'sell';
           const sizeSigned = isShort ? -size : size;
-          
+
+          const protection = PositionProtectionManager.getInstance().getProtection(symbol);
+
           return {
-            size: sizeSigned,
-            entryPrice: parseFloat(matched.openPrice || matched.entryPrice || matched.achievePrice || matched.openPriceAvg || '0'),
-            unrealizedPnl: parseFloat(matched.upl || matched.unrealizedPL || matched.unrealizedPnl || '0'),
-            holdSide: isShort ? 'short' : 'long',
-            rawSymbol: matched.symbol || matched.instId || mappedSymbol,
-            marginCoin: matched.marginCoin || (isReal ? 'USDT' : 'SUSDT')
+            verified: true,
+            position: {
+              size: sizeSigned,
+              entryPrice: parseFloat(matched.openPrice || matched.entryPrice || matched.achievePrice || matched.openPriceAvg || '0'),
+              unrealizedPnl: parseFloat(matched.upl || matched.unrealizedPL || matched.unrealizedPnl || '0'),
+              holdSide: isShort ? 'short' : 'long',
+              rawSymbol: matched.symbol || matched.instId || mappedSymbol,
+              marginCoin: matched.marginCoin || (isReal ? 'USDT' : 'SUSDT'),
+              stopLoss: protection?.stopLoss,
+              takeProfit: protection?.takeProfit,
+              protectionStatus: protection?.status || 'UNPROTECTED',
+              protectionMethod: protection?.calculationMethod || 'ATR_DYNAMIC',
+              slOrderId: protection?.slOrderId,
+              tpOrderId: protection?.tpOrderId,
+              lastValidated: protection?.lastValidated || Date.now(),
+              queryVerified: true
+            }
           };
         }
+
+        // Consulta verificada exitosamente pero sin posición abierta
+        return {
+          verified: true,
+          position: null
+        };
       }
-      return null;
-    } catch (error) {
+
+      return {
+        verified: false,
+        position: null,
+        error: 'Respuesta de Bitget no es un array válido de posiciones'
+      };
+    } catch (error: any) {
       console.warn(`[BitgetBroker] Error al consultar posición activa para ${symbol}:`, error);
-      return null;
+      return {
+        verified: false,
+        position: null,
+        error: error.message || String(error)
+      };
     }
+  }
+
+  /**
+   * Consulta el tamaño y PnL no realizado de posiciones activas en Bitget (Demo o Real).
+   */
+  public async getPosition(symbol: string): Promise<PositionInfo | null> {
+    const verified = await this.getVerifiedPosition(symbol);
+    if (!verified.verified) {
+      throw new Error(`[BITGET_QUERY_FAILED] ${verified.error || 'Falla de consulta al exchange'}`);
+    }
+    return verified.position;
   }
 
   /**
@@ -572,6 +653,15 @@ export class BitgetBroker extends BaseBroker {
     try {
       const resultado = await this.runWithExponentialBackoff(transaccionCierre);
       if (resultado.exito && resultado.resultado) {
+        // Cancelar exclusivamente las órdenes protectoras individuales de esta posición
+        const protection = PositionProtectionManager.getInstance().getProtection(symbol);
+        if (protection) {
+          await this.cancelProtectiveOrders(symbol, {
+            slOrderId: protection.slOrderId,
+            tpOrderId: protection.tpOrderId
+          });
+        }
+        await PositionProtectionManager.getInstance().onPositionClosed(symbol, this);
         return resultado.resultado;
       } else {
         throw new Error(resultado.error?.message || 'Error al cerrar posición');
@@ -586,5 +676,169 @@ export class BitgetBroker extends BaseBroker {
         reintentosRealizados: 0
       };
     }
+  }
+
+  /**
+   * Configura órdenes protectoras independientes para Bitget.
+   */
+  public async setupProtectiveOrders(request: ProtectiveOrderRequest): Promise<ProtectiveOrdersResult> {
+    const isReal = process.env.BITGET_MODO_REAL === 'true';
+    const mappedSymbol = this.mapSymbol(request.symbol);
+    const productType = this.getProductType();
+    const marginCoin = isReal ? 'USDT' : 'SUSDT';
+    const holdSide = (request.side.toUpperCase() === 'BUY' || request.side.toUpperCase() === 'LONG') ? 'long' : 'short';
+
+    const slClientOid = `sl_${request.clientOid}`.substring(0, 40);
+    const tpClientOid = `tp_${request.clientOid}`.substring(0, 40);
+
+    // Si no está en modo real o no tiene credenciales, simular
+    if (!isReal || !this.isConfigured()) {
+      const slOrderId = request.stopLoss > 0 ? `sl_bitget_sim_${Date.now()}` : undefined;
+      const tpOrderId = request.takeProfit > 0 ? `tp_bitget_sim_${Date.now()}` : undefined;
+      const status: ProtectionStatus = (slOrderId && tpOrderId)
+        ? 'PROTECTED'
+        : (slOrderId || tpOrderId)
+          ? 'PARTIALLY_PROTECTED'
+          : 'UNPROTECTED';
+
+      console.log(`[BitgetBroker] [DEMO] Órdenes protectoras configuradas: SL=${request.stopLoss}, TP=${request.takeProfit} -> ${status}`);
+      return {
+        success: true,
+        status,
+        slOrderId,
+        tpOrderId
+      };
+    }
+
+    // Modo Real Bitget V2 Plan Orders (/api/v2/mix/order/place-tpsl-order)
+    let slOrderId: string | undefined;
+    let tpOrderId: string | undefined;
+    const errors: string[] = [];
+
+    if (request.stopLoss > 0) {
+      try {
+        const payload = {
+          symbol: mappedSymbol,
+          productType,
+          marginCoin,
+          planType: 'pos_loss',
+          triggerPrice: request.stopLoss.toString(),
+          triggerType: 'mark_price',
+          holdSide,
+          clientOid: slClientOid
+        };
+        const res = await this.sendRequest('POST', '/api/v2/mix/order/place-tpsl-order', {}, payload);
+        slOrderId = res?.orderId || slClientOid;
+      } catch (err: any) {
+        errors.push(`Bitget SL falló: ${err.message || err}`);
+      }
+    }
+
+    if (request.takeProfit > 0) {
+      try {
+        const payload = {
+          symbol: mappedSymbol,
+          productType,
+          marginCoin,
+          planType: 'pos_profit',
+          triggerPrice: request.takeProfit.toString(),
+          triggerType: 'mark_price',
+          holdSide,
+          clientOid: tpClientOid
+        };
+        const res = await this.sendRequest('POST', '/api/v2/mix/order/place-tpsl-order', {}, payload);
+        tpOrderId = res?.orderId || tpClientOid;
+      } catch (err: any) {
+        errors.push(`Bitget TP falló: ${err.message || err}`);
+      }
+    }
+
+    let status: ProtectionStatus = 'UNPROTECTED';
+    if (slOrderId && tpOrderId) status = 'PROTECTED';
+    else if (slOrderId || tpOrderId) status = 'PARTIALLY_PROTECTED';
+    else status = errors.length > 0 ? 'UNKNOWN' : 'UNPROTECTED';
+
+    return {
+      success: status === 'PROTECTED',
+      status,
+      slOrderId,
+      tpOrderId,
+      error: errors.length > 0 ? errors.join('; ') : undefined
+    };
+  }
+
+  /**
+   * Cancela una orden individual en Bitget por orderId o clientOid.
+   * Evita tocar órdenes manuales u órdenes de otras estrategias.
+   */
+  public async cancelIndividualOrder(symbol: string, orderIdOrClientOid: string): Promise<boolean> {
+    const isReal = process.env.BITGET_MODO_REAL === 'true';
+    if (!isReal || !this.isConfigured()) {
+      console.log(`[BitgetBroker] [DEMO] Orden individual ${orderIdOrClientOid} cancelada.`);
+      return true;
+    }
+
+    try {
+      const mappedSymbol = this.mapSymbol(symbol);
+      const productType = this.getProductType();
+      const marginCoin = isReal ? 'USDT' : 'SUSDT';
+
+      const isClientOid = orderIdOrClientOid.startsWith('sl_') || orderIdOrClientOid.startsWith('tp_') || orderIdOrClientOid.startsWith('cli_');
+      const payload: Record<string, string> = {
+        symbol: mappedSymbol,
+        productType,
+        marginCoin,
+        ...(isClientOid ? { clientOid: orderIdOrClientOid } : { orderId: orderIdOrClientOid })
+      };
+
+      console.log(`[BitgetBroker] [REAL] Cancelando orden individual ${orderIdOrClientOid}...`);
+      await this.sendRequest('POST', '/api/v2/mix/order/cancel-order', {}, payload);
+      return true;
+    } catch (err: any) {
+      if (err.message?.includes('not exist') || err.message?.includes('already canceled')) {
+        return true;
+      }
+      console.warn(`[BitgetBroker] Aviso al cancelar orden individual ${orderIdOrClientOid}: ${err.message || err}`);
+      return false;
+    }
+  }
+
+  /**
+   * Cancela exclusivamente las órdenes protectoras (slOrderId y tpOrderId) de una posición en Bitget.
+   * Jamás utiliza cancel-all-orders para proteger órdenes manuales y otras estrategias.
+   */
+  public async cancelProtectiveOrders(symbol: string, orderIds?: ProtectiveOrderIds): Promise<ProtectiveCancellationResult> {
+    const errors: string[] = [];
+    let slCancelled: boolean | undefined = undefined;
+    let tpCancelled: boolean | undefined = undefined;
+
+    let targetSl = orderIds?.slOrderId;
+    let targetTp = orderIds?.tpOrderId;
+
+    if (!targetSl && !targetTp) {
+      const protection = PositionProtectionManager.getInstance().getProtection(symbol);
+      targetSl = protection?.slOrderId;
+      targetTp = protection?.tpOrderId;
+    }
+
+    if (targetSl) {
+      const ok = await this.cancelIndividualOrder(symbol, targetSl);
+      slCancelled = ok;
+      if (!ok) errors.push(`No se pudo cancelar Stop Loss individual (${targetSl})`);
+    }
+
+    if (targetTp) {
+      const ok = await this.cancelIndividualOrder(symbol, targetTp);
+      tpCancelled = ok;
+      if (!ok) errors.push(`No se pudo cancelar Take Profit individual (${targetTp})`);
+    }
+
+    const success = errors.length === 0;
+    return {
+      slCancelled,
+      tpCancelled,
+      success,
+      errors: errors.length > 0 ? errors : undefined
+    };
   }
 }

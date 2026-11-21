@@ -15,7 +15,8 @@ import { analizarVelasConGemini } from '../../integrations/gemini-visual.ts';
 import { db } from '../../db/index.ts';
 import { marketCandles } from '../../db/schema.ts';
 import { eq, and, desc } from 'drizzle-orm';
-import { mapSymbol, getProductType, mapTimeframeToGranularity } from '../../execution/brokers/bitget-utils.ts';
+import { MarketDataFactory } from '../../providers/market-data-factory.ts';
+import { MarketDataMetadata } from '../../providers/types.ts';
 
 /**
  * Agente de Análisis Técnico Inteligente.
@@ -38,64 +39,7 @@ export class TechnicalAnalystAgent extends BaseAgent {
     this.memoryCache.set(cacheKey, { candles, timestamp: Date.now() });
   }
 
-  /**
-   * Traduce un símbolo común como "BTC/USDT" al formato adecuado de Bitget.
-   */
-  private mapSymbol(symbol: string): string {
-    return mapSymbol(symbol);
-  }
-
-  private getProductType(): string {
-    return getProductType();
-  }
-
-  private mapTimeframeToGranularity(timeframe: string): string {
-    return mapTimeframeToGranularity(timeframe);
-  }
-
-
-  private async fetchCandlesFromBitget(symbol: string, timeframe: string): Promise<Candle[]> {
-    const mappedSymbol = this.mapSymbol(symbol);
-    const productType = this.getProductType();
-    const granularity = this.mapTimeframeToGranularity(timeframe);
-    const limit = '100';
-
-    const url = `https://api.bitget.com/api/v2/mix/market/candles?symbol=${mappedSymbol}&productType=${productType}&granularity=${granularity}&limit=${limit}`;
-    
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 5000); // 5 seconds timeout
-
-    try {
-      const response = await fetch(url, { signal: controller.signal });
-      clearTimeout(timeoutId);
-
-      if (!response.ok) {
-        throw new Error(`HTTP status ${response.status}`);
-      }
-
-      const json = await response.json();
-      if (json.code !== '00000' || !json.data) {
-        throw new Error(`Bitget error code: ${json.code}, msg: ${json.msg}`);
-      }
-
-      const candles: Candle[] = json.data.map((item: any[]) => {
-        return {
-          time: parseInt(item[0], 10),
-          open: parseFloat(item[1]),
-          high: parseFloat(item[2]),
-          low: parseFloat(item[3]),
-          close: parseFloat(item[4]),
-          volume: parseFloat(item[5])
-        };
-      });
-
-      return candles.sort((a, b) => a.time - b.time);
-    } catch (error) {
-      clearTimeout(timeoutId);
-      console.error(`[TechnicalAnalystAgent] Error fetching candles from Bitget:`, error);
-      throw error;
-    }
-  }
+  private lastFetchedMetadata: MarketDataMetadata | undefined;
 
   private async getCandles(symbol: string, timeframe: string): Promise<Candle[]> {
     const cacheKey = `${symbol}-${timeframe}`;
@@ -108,12 +52,23 @@ export class TechnicalAnalystAgent extends BaseAgent {
       return cached.candles;
     }
 
-    // 2. Try fetching from Bitget API
+    // 2. Try fetching from active MarketDataProvider
+    const provider = MarketDataFactory.getProvider();
     try {
-      console.log(`[TechnicalAnalystAgent] Fetching latest candles from Bitget API for ${symbol} en ${timeframe}...`);
-      const candles = await this.fetchCandlesFromBitget(symbol, timeframe);
+      console.log(`[TechnicalAnalystAgent] Fetching latest candles from ${provider.exchange.toUpperCase()} API for ${symbol} en ${timeframe}...`);
+      const result = await provider.getCandles(symbol, timeframe, 100);
+      this.lastFetchedMetadata = result.metadata;
 
-      if (candles && candles.length > 0) {
+      if (result.candles && result.candles.length > 0) {
+        const candles: Candle[] = result.candles.map(c => ({
+          time: c.timestamp,
+          open: c.open,
+          high: c.high,
+          low: c.low,
+          close: c.close,
+          volume: c.volume
+        }));
+
         this.memoryCache.set(cacheKey, { candles, timestamp: now });
 
         try {
@@ -157,7 +112,7 @@ export class TechnicalAnalystAgent extends BaseAgent {
         return candles;
       }
     } catch (apiError) {
-      console.warn(`[TechnicalAnalystAgent] API Fetch failed. Falling back to DB:`, apiError);
+      console.warn(`[TechnicalAnalystAgent] API Fetch from ${provider.exchange} failed. Falling back to DB:`, apiError);
     }
 
     // 3. Fallback to database
@@ -443,17 +398,19 @@ export class TechnicalAnalystAgent extends BaseAgent {
     } catch (error) {
       console.error(`[TechnicalAnalystAgent] Error crítico: No se pudieron obtener velas de mercado reales para ${symbol}:${timeframe}:`, error);
 
-      // Escribir el assessment "UNAVAILABLE" en el Blackboard con confianza baja (0.1)
+      // Escribir el assessment "UNAVAILABLE" en el Blackboard con confianza 0
+      const provider = MarketDataFactory.getProvider();
       const assessment: AgentAssessment = {
         agentName: this.name,
         timestamp: Date.now(),
         score: 0,
-        confidence: 0.1,
+        confidence: 0,
         data: { 
           dataSource: 'UNAVAILABLE', 
+          exchange: provider.exchange,
           error: error instanceof Error ? error.message : String(error) 
         },
-        justification: `El agente Técnico no pudo recuperar datos reales del mercado (Bitget API y DB no disponibles).`
+        justification: `El agente Técnico no pudo recuperar datos reales del mercado (${provider.exchange.toUpperCase()} API y DB no disponibles).`
       };
 
       this.blackboard.writeAssessment(symbol, timeframe, assessment);
@@ -616,7 +573,8 @@ export class TechnicalAnalystAgent extends BaseAgent {
       analisisVisual,
       scoreConsolidado: scoreFinal,
       confianza,
-      justificacionConsolidada
+      justificacionConsolidada,
+      metadata: this.lastFetchedMetadata
     };
 
     // 4. Escritura oficial tipada en el Blackboard

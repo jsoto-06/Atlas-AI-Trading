@@ -17,6 +17,7 @@ export interface OrderRequest {
   takeProfit?: number; // Nivel de salida por beneficios
   leverage?: number; // Apalancamiento objetivo
   clientOid?: string; // Identificador determinista persistido de orden cliente
+  closeReason?: string; // Motivo de cierre (TAKE_PROFIT, STOP_LOSS, TREND_REVERSAL, MANUAL, etc.)
   timestamp: number;
 }
 

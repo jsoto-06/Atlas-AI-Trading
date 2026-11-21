@@ -19,4 +19,7 @@ export interface RiskManagerAnalystOutput {
   rejection_reason: string | null; // Razón de rechazo exacta si safe_to_operate es false
   justificacionConsolidada: string; // Explicación de las operaciones y cálculos en castellano
   dataSource?: 'REAL_TIME_VERIFIED' | 'UNAVAILABLE';
+  atr_value?: number;
+  protection_method?: 'ATR_DYNAMIC' | 'FIXED_RISK_RATIO' | 'MANUAL';
+  metadata?: import('../../providers/types.ts').MarketDataMetadata;
 }

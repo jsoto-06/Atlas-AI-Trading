@@ -9,7 +9,9 @@ import { RiskManagerAnalystOutput } from './types.ts';
 import { db } from '../../db/index.ts';
 import { settings, users, trades } from '../../db/schema.ts';
 import { eq, and } from 'drizzle-orm';
-import { mapSymbol, getProductType } from '../../execution/brokers/bitget-utils.ts';
+import { MarketDataFactory } from '../../providers/market-data-factory.ts';
+import { UnifiedSpreadInfo } from '../../providers/types.ts';
+import { PositionProtectionManager } from '../../execution/protection/position-protection-manager.ts';
 
 /**
  * Agente Gestor de Riesgos (Risk Manager Agent - Firewall Matemático Determinista).
@@ -85,51 +87,11 @@ export class RiskManagerAgent extends BaseAgent {
   }
 
   /**
-   * Obtiene el spread real de Bitget consultando el libro de órdenes en tiempo real.
-   * Retorna el spread relativo calculado como: (bestAsk - bestBid) / bestBid.
+   * Obtiene el spread real consultando el proveedor del exchange activo.
    */
-  private async fetchBitgetSpread(symbol: string): Promise<number> {
-    const mappedSymbol = mapSymbol(symbol);
-    const productType = getProductType();
-    const depthUrl = `https://api.bitget.com/api/v2/mix/market/merge-depth?symbol=${mappedSymbol}&productType=${productType}&limit=5`;
-
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 4000); // 4 seconds timeout
-
-    try {
-      const response = await fetch(depthUrl, { signal: controller.signal });
-      clearTimeout(timeoutId);
-
-      if (!response.ok) {
-        throw new Error(`HTTP error status: ${response.status}`);
-      }
-
-      const json = await response.json();
-      if (json.code !== '00000' || !json.data) {
-        throw new Error(`Bitget depth API error: ${json.code} - ${json.msg}`);
-      }
-
-      const bids = json.data.bids || [];
-      const asks = json.data.asks || [];
-
-      if (bids.length === 0 || asks.length === 0) {
-        throw new Error('Libro de órdenes vacío (bids o asks no disponibles).');
-      }
-
-      const bestBid = parseFloat(bids[0][0]);
-      const bestAsk = parseFloat(asks[0][0]);
-
-      if (isNaN(bestBid) || isNaN(bestAsk) || bestBid <= 0 || bestAsk <= 0) {
-        throw new Error('Precios del libro de órdenes inválidos o nulos.');
-      }
-
-      const spread = (bestAsk - bestBid) / bestBid;
-      return spread;
-    } catch (error) {
-      clearTimeout(timeoutId);
-      console.error('[RiskManagerAgent] Error al obtener el spread real de Bitget:', error);
-      throw error;
-    }
+  private async fetchMarketSpread(symbol: string): Promise<UnifiedSpreadInfo> {
+    const provider = MarketDataFactory.getProvider();
+    return provider.getSpread(symbol);
   }
 
   /**
@@ -189,7 +151,7 @@ export class RiskManagerAgent extends BaseAgent {
     }
 
     const currentCycle = this.blackboard.getActiveCycle(symbol, timeframe);
-    const isBacktest = currentCycle?.startsWith('BT_') || process.env.NODE_ENV === 'test';
+    const isBacktest = currentCycle?.startsWith('BT_') ?? false;
 
     // Intentar sincronizar el capital de la cuenta con el saldo real disponible en el broker activo (solo en trading en vivo)
     if (!isBacktest) {
@@ -274,15 +236,27 @@ export class RiskManagerAgent extends BaseAgent {
       }
     }
 
-    // 3. Obtener el spread real de Bitget (o usar fallback estimado de 0.04% en tests/backtests)
+    // 3. Obtener el spread real del proveedor activo
+    const provider = MarketDataFactory.getProvider();
+    let currentSpread = 0.0004;
+    let spreadInfo: UnifiedSpreadInfo | null = null;
+
     if (isBacktest) {
-      spreadBitget = 0.0004;
+      currentSpread = 0.0004;
     } else {
       try {
-        spreadBitget = await this.fetchBitgetSpread(symbol);
-        console.log(`[RiskManagerAgent] Spread real de Bitget obtenido para ${symbol}: ${(spreadBitget * 100).toFixed(4)}%`);
-      } catch (apiError) {
-        spreadBitget = 0.0004; // 0.04% spread estimado de contingencia
+        spreadInfo = await this.fetchMarketSpread(symbol);
+        currentSpread = spreadInfo.spreadPct;
+        console.log(`[RiskManagerAgent] Spread real de ${provider.exchange.toUpperCase()} obtenido para ${symbol}: ${(currentSpread * 100).toFixed(4)}%`);
+        if (spreadInfo.metadata.validationStatus !== 'VALID') {
+          const rejection_reason = `Spread con estado no válido en ${provider.exchange.toUpperCase()}: ${spreadInfo.metadata.validationStatus}`;
+          this.bloquearPorSeguridad(symbol, timeframe, rejection_reason);
+          return;
+        }
+      } catch (apiError: any) {
+        const rejection_reason = `Error crítico al consultar spread de ${provider.exchange.toUpperCase()}: ${apiError.message || apiError}`;
+        this.bloquearPorSeguridad(symbol, timeframe, rejection_reason);
+        return;
       }
     }
 
@@ -349,9 +323,10 @@ export class RiskManagerAgent extends BaseAgent {
         rejection_reason = `Volatilidad del Mercado Extrema. ATR Relativo: ${(atrVolatilidadInstantnea * 100).toFixed(2)}% supera el umbral de seguridad de ${(limits.maxAtrVolatility * 100).toFixed(2)}%. No es seguro colocar órdenes con spread flotante.`;
       }
 
-      if (safe_to_operate && spreadBitget > limits.maxBitgetSpread) {
+      const maxAllowedSpread = limits.maxBitgetSpread ?? 0.002;
+      if (safe_to_operate && currentSpread > maxAllowedSpread) {
         safe_to_operate = false;
-        rejection_reason = `Spread del Exchange Elevado. Bitget spread actual: ${(spreadBitget * 100).toFixed(2)}% excede el límite de ${(limits.maxBitgetSpread * 100).toFixed(2)}% configurado en el firewall.`;
+        rejection_reason = `Spread del Exchange Elevado. ${provider.exchange.toUpperCase()} spread actual: ${(currentSpread * 100).toFixed(2)}% excede el límite de ${(maxAllowedSpread * 100).toFixed(2)}% configurado en el firewall.`;
       }
 
       // 3. Recuperar Decisión de Dirección desde el Supervisor
@@ -363,6 +338,13 @@ export class RiskManagerAgent extends BaseAgent {
       if (safe_to_operate && decisionSupervisor === 'HOLD') {
         safe_to_operate = false;
         rejection_reason = 'El Agente Supervisor no ha emitido una señal de entrada (HOLD).';
+      }
+
+      // Verificación Fail-Safe de Protección: Si hay una posición activa desprotegida, bloquear nuevas órdenes
+      const activeProtection = PositionProtectionManager.getInstance().getProtection(symbol);
+      if (activeProtection && (activeProtection.status === 'UNPROTECTED' || activeProtection.status === 'UNKNOWN')) {
+        safe_to_operate = false;
+        rejection_reason = `POSICIÓN DESPROTEGIDA: La posición activa en ${symbol} se encuentra en estado '${activeProtection.status}' (sin confirmación de Stop Loss). Nuevas entradas bloqueadas por seguridad.`;
       }
 
       // 4. Filtro de Viabilidad de la Estrategia (Risk-Reward Ratio) y dimensionamiento
@@ -390,10 +372,20 @@ export class RiskManagerAgent extends BaseAgent {
             calculated_take_profit = Number((precioActual + distanciaTP).toFixed(2));
             // Activación del trailing stop al superar el primer tramo (1.5 * ATR de beneficio)
             trailing_stop_activation = Number((precioActual + 1.5 * atrVal).toFixed(2));
+
+            if (calculated_stop_loss >= precioActual || calculated_take_profit <= precioActual) {
+              safe_to_operate = false;
+              rejection_reason = `Inconsistencia matemática en niveles ATR para BUY: SL ($${calculated_stop_loss}) debe ser menor que precio ($${precioActual}) y TP ($${calculated_take_profit}) mayor.`;
+            }
           } else { // SELL (Short)
             calculated_stop_loss = Number((precioActual + distanciaSL).toFixed(2));
             calculated_take_profit = Number((precioActual - distanciaTP).toFixed(2));
             trailing_stop_activation = Number((precioActual - 1.5 * atrVal).toFixed(2));
+
+            if (calculated_stop_loss <= precioActual || calculated_take_profit >= precioActual) {
+              safe_to_operate = false;
+              rejection_reason = `Inconsistencia matemática en niveles ATR para SELL: SL ($${calculated_stop_loss}) debe ser mayor que precio ($${precioActual}) y TP ($${calculated_take_profit}) menor.`;
+            }
           }
 
           // 5. Dimensionamiento Científico de la Posición (Position Sizing)
@@ -421,15 +413,21 @@ export class RiskManagerAgent extends BaseAgent {
           const DEFAULT_CONSERVATIVE_RISK = 0.01; // Sizing conservador del 1% si no hay suficiente historial
 
           if (empiricalWinRate !== null && empiricalWinRate > 0) {
-            const p = Math.max(0.35, Math.min(0.75, empiricalWinRate));
+            // FIX D01: Sin floor artificial de 0.35 para reflejar la expectativa matemática real
+            const p = Math.min(0.75, empiricalWinRate);
             const b = risk_reward_ratio; // Ratio Riesgo:Beneficio (ej. 2.25)
             const q = 1 - p;
 
             const kellyRaw = p - (q / b);
-            // Fracción conservadora (Quarter-Kelly)
-            const quarterKelly = Math.max(0, kellyRaw) * 0.25;
-            // Aplicar Hard Cap al riesgo de Kelly
-            kelly_fraction = Number(Math.min(quarterKelly, HARD_MAX_RISK_FRACTION).toFixed(4));
+            if (kellyRaw <= 0) {
+              console.warn(`[RiskManagerAgent] Expectativa matemática no positiva según Kelly (p=${p.toFixed(4)}, b=${b}, kellyRaw=${kellyRaw.toFixed(4)}). Bloqueando.`);
+              safe_to_operate = false;
+              rejection_reason = `Estrategia con expectativa matemática no positiva (Kelly=${kellyRaw.toFixed(4)}). Fracción de riesgo 0.`;
+              kelly_fraction = 0;
+            } else {
+              const quarterKelly = kellyRaw * 0.25;
+              kelly_fraction = Number(Math.min(quarterKelly, HARD_MAX_RISK_FRACTION).toFixed(4));
+            }
           } else {
             // NO KELLY si no hay suficiente historial empírico. Usar sizing conservador predeterminado (1%).
             kelly_fraction = DEFAULT_CONSERVATIVE_RISK;
@@ -477,7 +475,10 @@ export class RiskManagerAgent extends BaseAgent {
         risk_reward_ratio,
         rejection_reason,
         justificacionConsolidada: justificacion,
-        dataSource: 'REAL_TIME_VERIFIED'
+        dataSource: 'REAL_TIME_VERIFIED',
+        atr_value: atrVal,
+        protection_method: 'ATR_DYNAMIC',
+        metadata: spreadInfo?.metadata
       };
 
       // 7. Escribir resultado síncronamente al Blackboard

@@ -6,7 +6,8 @@
 import { BaseAgent } from '../base-agent.ts';
 import { AgentName, AgentAssessment } from '../../types.ts';
 import { DivergenceItem, DivergenceAnalystOutput, DivergenceType, IndicatorType } from './types.ts';
-import { mapSymbol, getProductType, mapTimeframeToGranularity } from '../../execution/brokers/bitget-utils.ts';
+import { MarketDataFactory } from '../../providers/market-data-factory.ts';
+import { MarketDataMetadata } from '../../providers/types.ts';
 
 interface Candle {
   time: number;
@@ -37,49 +38,7 @@ export class DivergenceAgent extends BaseAgent {
 
   private memoryCache: Map<string, CacheEntry> = new Map();
   private readonly CACHE_TTL_MS = 60000; // 1 minute memory cache for candles
-
-  private async fetchCandlesFromBitget(symbol: string, timeframe: string): Promise<Candle[]> {
-    const cleanSymbol = symbol.replace('/', '').toUpperCase();
-    const productType = 'USDT-FUTURES';
-    const granularity = mapTimeframeToGranularity(timeframe);
-    const limit = '100';
-
-    const url = `https://api.bitget.com/api/v2/mix/market/candles?symbol=${cleanSymbol}&productType=${productType}&granularity=${granularity}&limit=${limit}`;
-    
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 5000); // 5 seconds timeout
-
-    try {
-      const response = await fetch(url, { signal: controller.signal });
-      clearTimeout(timeoutId);
-
-      if (!response.ok) {
-        throw new Error(`HTTP status ${response.status}`);
-      }
-
-      const json = await response.json();
-      if (json.code !== '00000' || !json.data) {
-        throw new Error(`Bitget error code: ${json.code}, msg: ${json.msg}`);
-      }
-
-      const candles: Candle[] = json.data.map((item: any[]) => {
-        return {
-          time: parseInt(item[0], 10),
-          open: parseFloat(item[1]),
-          high: parseFloat(item[2]),
-          low: parseFloat(item[3]),
-          close: parseFloat(item[4]),
-          volume: parseFloat(item[5])
-        };
-      });
-
-      return candles.sort((a, b) => a.time - b.time);
-    } catch (error) {
-      clearTimeout(timeoutId);
-      console.error(`[DivergenceAgent] Error fetching candles from Bitget:`, error);
-      throw error;
-    }
-  }
+  private lastFetchedMetadata: MarketDataMetadata | undefined;
 
   private calcularRSI(precios: number[], periodos = 14): number[] {
     const rsi: number[] = new Array(precios.length).fill(50);
@@ -272,33 +231,45 @@ export class DivergenceAgent extends BaseAgent {
    * Ejecuta el escaneo de divergencias en paralelo sobre múltiples osciladores reales.
    */
   public async analyze(symbol: string, timeframe: string): Promise<void> {
-    console.log(`[DivergenceAgent] Escaneando divergencias matemáticas reales para ${symbol}:${timeframe}...`);
+    const provider = MarketDataFactory.getProvider();
+    console.log(`[DivergenceAgent] Escaneando divergencias matemáticas para ${symbol}:${timeframe} con ${provider.exchange.toUpperCase()}...`);
     const now = Date.now();
     let candles: Candle[] = [];
 
-    // 1. Obtener velas de Bitget (o de caché)
+    // 1. Obtener velas del proveedor activo (o de caché)
     const cacheKey = `${symbol}-${timeframe}`;
     const cached = this.memoryCache.get(cacheKey);
     if (cached && (now - cached.timestamp < this.CACHE_TTL_MS)) {
       candles = cached.candles;
     } else {
       try {
-        candles = await this.fetchCandlesFromBitget(symbol, timeframe);
-        this.memoryCache.set(cacheKey, { candles, timestamp: now });
+        const result = await provider.getCandles(symbol, timeframe, 100);
+        this.lastFetchedMetadata = result.metadata;
+        if (result.candles && result.candles.length > 0) {
+          candles = result.candles.map(c => ({
+            time: c.timestamp,
+            open: c.open,
+            high: c.high,
+            low: c.low,
+            close: c.close,
+            volume: c.volume
+          }));
+          this.memoryCache.set(cacheKey, { candles, timestamp: now });
+        }
       } catch (error) {
-        console.error(`[DivergenceAgent] Error crítico al obtener velas de Bitget para divergencia:`, error);
+        console.error(`[DivergenceAgent] Error crítico al obtener velas de ${provider.exchange} para divergencia:`, error);
         
-        // Retornar assessment UNAVAILABLE en caso de falla de API
         const assessment: AgentAssessment = {
           agentName: this.name,
           timestamp: Date.now(),
           score: 0,
-          confidence: 0.1,
+          confidence: 0,
           data: { 
             dataSource: 'UNAVAILABLE',
+            exchange: provider.exchange,
             error: error instanceof Error ? error.message : String(error)
           },
-          justification: `El agente Divergence no pudo recuperar las velas en tiempo real de Bitget para su cálculo.`
+          justification: `El agente Divergence no pudo recuperar las velas en tiempo real de ${provider.exchange.toUpperCase()} para su cálculo.`
         };
 
         this.blackboard.writeAssessment(symbol, timeframe, assessment);
@@ -315,10 +286,11 @@ export class DivergenceAgent extends BaseAgent {
         agentName: this.name,
         timestamp: Date.now(),
         score: 0,
-        confidence: 0.1,
+        confidence: 0,
         data: { 
           dataSource: 'INSUFFICIENT_DATA', 
-          count: candles.length
+          count: candles.length,
+          metadata: this.lastFetchedMetadata
         },
         justification: `El agente Divergence no pudo realizar el escaneo por datos insuficientes en las velas (${candles.length}/${minMuestras} requeridas).`
       };
@@ -377,7 +349,7 @@ export class DivergenceAgent extends BaseAgent {
     const confianza = confirmados.length > 0 ? (confluenciaDivergencias ? 0.95 : 0.75) : 0.50;
 
     // 8. Elaborar justificación narrativa real
-    let justificacion = `Escaneo de fractales y divergencias sobre datos reales de Bitget finalizado. `;
+    let justificacion = `Escaneo de fractales y divergencias sobre datos reales de ${provider.exchange.toUpperCase()} finalizado. `;
     if (confirmados.length > 0) {
       justificacion += `Se detecta consenso ${estadoDivergenciaGeneral} activo confirmado por: ${confirmados.map(c => c.indicador).join(', ')}. `;
       if (confluenciaDivergencias) {
@@ -396,7 +368,8 @@ export class DivergenceAgent extends BaseAgent {
       estadoDivergenciaGeneral,
       scoreConsolidado,
       confianza,
-      justificacionConsolidada: justificacion
+      justificacionConsolidada: justificacion,
+      metadata: this.lastFetchedMetadata
     };
 
     // 9. Escribir al Blackboard

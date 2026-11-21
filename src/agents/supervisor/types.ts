@@ -16,4 +16,10 @@ export interface SupervisorAnalystOutput {
   weight_distribution: Record<string, number>; // Distribución de pesos dinámicos aplicados a cada agente analizado
   confidence_level: number; // Nivel de confianza ponderada de 0.0 a 1.0
   justificacion_cognitiva: string; // Explicación institucional redactada en castellano
+  activeExchange?: string;
+  crossExchangeAudit?: {
+    expectedExchange: string;
+    verifiedAgents: string[];
+    discardedAgents: Array<{ name: string; reason: string }>;
+  };
 }

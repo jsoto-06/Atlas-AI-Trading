@@ -4,321 +4,423 @@
  */
 
 import { BitgetWebSocketListener, WSOrderEvent, WSPositionEvent } from './websocket-listener.ts';
+import { IExecutionEventListener, ExecutionEvent } from './reconciliation/types.ts';
+import { KrakenExecutionListener } from './reconciliation/kraken-execution-listener.ts';
+import { BitgetExecutionListener } from './reconciliation/bitget-execution-listener.ts';
 import { db } from '../db/index.ts';
-import { trades, auditLogs, supervisorDecisions } from '../db/schema.ts';
+import { trades, positions, auditLogs } from '../db/schema.ts';
 import { eq, and, desc } from 'drizzle-orm';
 
 /**
- * Motor de Conciliación de Estados y Telemetría de Ejecución (ReconciliationEngine).
+ * Motor de Conciliación de Estados y Telemetría de Ejecución Multi-Exchange (ReconciliationEngine).
  * 
- * Este motor sintoniza los eventos del WebSocket privado de Bitget en tiempo real.
- * Al identificar transiciones de órdenes a estado 'FILLED' (Llenado Completo):
- * 1. Calcula el Deslizamiento real de Ejecución (Slippage) comparando el precio ejecutado (fillPrice)
- *    con el precio original solicitado por el Supervisor (requestedPrice / price).
- * 2. Ejecuta conciliación y reconciliación en la base de datos (Drizzle ORM) sobre la tabla de `trades`
- *    actualizando precios promedio de entrada o salida, estados, y tiempos de ejecución.
- * 3. Registra detalladamente métricas de deslizamiento y telemetría en la bitácora institucional `auditLogs`.
+ * Desacoplado de exchanges específicos mediante la interfaz `IExecutionEventListener`.
+ * Sintoniza eventos de ejecución normalizados (`ExecutionEvent`) tanto en Paper Trading como en Live:
+ * 1. Calcula Slippage real y desviación direccional frente al precio teórico.
+ * 2. Ejecuta conciliación idempotente en PostgreSQL (`trades` y `positions`) con transacciones seguras.
+ * 3. Registra auditoría institucional en `auditLogs`.
+ * 4. Gestiona la reconciliación inicial obligatoria de arranque (Startup Recovery) para evitar drift de cartera.
  */
 export class ReconciliationEngine {
   private static instance: ReconciliationEngine | null = null;
-  private listener: BitgetWebSocketListener;
+  private listeners: Set<IExecutionEventListener> = new Set();
+  private processedEvents: Set<string> = new Set(); // Cache de idempotencia para eventos de ejecución
 
-  public static getInstance(listener?: BitgetWebSocketListener): ReconciliationEngine {
+  public static getInstance(listener?: IExecutionEventListener | BitgetWebSocketListener): ReconciliationEngine {
     if (!ReconciliationEngine.instance) {
-      const wsListener = listener || BitgetWebSocketListener.getInstance();
-      ReconciliationEngine.instance = new ReconciliationEngine(wsListener);
+      ReconciliationEngine.instance = new ReconciliationEngine(listener);
+    } else if (listener) {
+      if ('onExecutionEvent' in listener) {
+        ReconciliationEngine.instance.registerListener(listener as IExecutionEventListener);
+      }
     }
     return ReconciliationEngine.instance;
   }
 
-  constructor(listener: BitgetWebSocketListener) {
-
-    this.listener = listener;
-    this.inicializarSuscripciones();
+  constructor(listener?: IExecutionEventListener | BitgetWebSocketListener) {
+    if (listener) {
+      if ('onExecutionEvent' in listener) {
+        this.registerListener(listener as IExecutionEventListener);
+      } else if ('onOrderUpdate' in listener) {
+        const bitgetListener = BitgetExecutionListener.getInstance(listener as BitgetWebSocketListener);
+        this.registerListener(bitgetListener);
+      }
+    } else {
+      // Registrar por defecto oyentes para Kraken y Bitget
+      this.registerListener(KrakenExecutionListener.getInstance());
+      this.registerListener(BitgetExecutionListener.getInstance());
+    }
   }
 
   /**
-   * Conecta los canales del listener de WebSockets a los procesadores del motor de conciliación.
+   * Registra un nuevo oyente de eventos de ejecución para un exchange.
    */
-  private inicializarSuscripciones(): void {
-    console.log('[ReconciliationEngine] Acoplando sensores de conciliación a los flujos del WebSocket...');
-    
-    // Escuchar el canal de órdenes
-    this.listener.onOrderUpdate(async (event) => {
-      try {
-        await this.procesarEventoOrden(event);
-      } catch (error) {
-        console.error('[ReconciliationEngine] Error crítico al procesar evento de orden:', error);
-      }
-    });
+  public registerListener(listener: IExecutionEventListener): void {
+    if (this.listeners.has(listener)) return;
+    this.listeners.add(listener);
 
-    // Escuchar el canal de posiciones
-    this.listener.onPositionUpdate(async (event) => {
+    console.log(`[ReconciliationEngine] Acoplando sensores de conciliación a ${listener.exchange}...`);
+    listener.onExecutionEvent(async (event) => {
       try {
-        await this.procesarEventoPosicion(event);
+        await this.procesarEventoEjecucion(event);
       } catch (error) {
-        console.error('[ReconciliationEngine] Error crítico al procesar evento de posición:', error);
+        console.error(`[ReconciliationEngine] Error crítico al procesar evento de ejecución de ${listener.exchange}:`, error);
       }
     });
   }
 
   /**
-   * Procesa las actualizaciones de órdenes de Bitget.
-   * Filtra por eventos de tipo 'FILLED' para aplicar conciliación contable de cartera.
+   * Procesa cualquier evento unificado de ejecución con garantía de idempotencia.
    */
-  public async procesarEventoOrden(event: WSOrderEvent): Promise<void> {
-    const { orderId, clientOrderId, symbol, side, price, fillPrice, size, status, timestamp } = event;
-
-    console.log(`[ReconciliationEngine] [TELEMETRÍA] Evento de Órden recibido: ID ${orderId} | Símbolo: ${symbol} | Estado: ${status} | Lado: ${side}`);
-
-    if (status !== 'FILLED') {
-      // Solo nos interesa conciliar las órdenes completadas de forma definitiva
+  public async procesarEventoEjecucion(event: ExecutionEvent): Promise<void> {
+    const eventKey = `${event.exchange}:${event.eventType}:${event.clientOid || event.orderId || event.symbol}_${event.timestamp}`;
+    if (this.processedEvents.has(eventKey)) {
+      console.log(`[ReconciliationEngine] [IDEMPOTENCIA] Evento duplicado ignorado: ${eventKey}`);
       return;
     }
+    this.processedEvents.add(eventKey);
 
-    // 1. Cálculo matemático de Deslizamiento (Slippage)
-    // El deslizamiento absoluto es la diferencia entre el precio ejecutado real y el solicitado/teórico
-    const precioTeorico = price > 0 ? price : fillPrice; // Fallback si no viene precio original
-    const slippageAbs = fillPrice - precioTeorico;
-    
-    // Para compras, un precio ejecutado mayor que el teórico es un deslizamiento negativo (malo).
-    // Para ventas (Shorts), un precio ejecutado menor es malo.
-    const slippageDirectionMultiplier = side === 'BUY' ? 1 : -1;
-    const slippageDesfavorableAbs = slippageAbs * slippageDirectionMultiplier;
-    
-    // Porcentaje de deslizamiento respecto al precio teórico
-    const slippagePct = precioTeorico > 0 ? (slippageAbs / precioTeorico) * 100 : 0;
-    const slippageDesfavorablePct = precioTeorico > 0 ? (slippageDesfavorableAbs / precioTeorico) * 100 : 0;
+    console.log(
+      `[ReconciliationEngine] [TELEMETRÍA] Evento de ejecución recibido: Exchange: ${event.exchange} | Tipo: ${event.eventType} | Símbolo: ${event.symbol} | Lado: ${event.side}`
+    );
 
-    console.log(`[ReconciliationEngine] [CÁLCULO SLIPPAGE] Ejecutado: ${fillPrice} USD | Teórico: ${precioTeorico} USD | Desviación: ${slippagePct.toFixed(4)}% (Direccional: ${slippageDesfavorablePct.toFixed(4)}%)`);
+    // 1. Cálculo de Deslizamiento (Slippage) si aplica
+    if (event.fillPrice && event.price) {
+      const precioTeorico = event.price > 0 ? event.price : event.fillPrice;
+      const slippageAbs = event.fillPrice - precioTeorico;
+      const slippageDirectionMultiplier = (event.side === 'BUY' || event.side === 'LONG') ? 1 : -1;
+      const slippageDesfavorableAbs = slippageAbs * slippageDirectionMultiplier;
+      const slippagePct = precioTeorico > 0 ? (slippageAbs / precioTeorico) * 100 : 0;
+      const slippageDesfavorablePct = precioTeorico > 0 ? (slippageDesfavorableAbs / precioTeorico) * 100 : 0;
+
+      console.log(
+        `[ReconciliationEngine] [CÁLCULO SLIPPAGE] Exchange: ${event.exchange} | Ejecutado: ${event.fillPrice} USD | Teórico: ${precioTeorico} USD | Desviación: ${slippagePct.toFixed(4)}% (Direccional: ${slippageDesfavorablePct.toFixed(4)}%)`
+      );
+
+      try {
+        await db.insert(auditLogs).values({
+          agentName: 'Reconciliation',
+          level: 'INFO',
+          message: `Ejecución en ${event.exchange} conciliada. Slippage: ${slippagePct.toFixed(4)}%`,
+          payload: {
+            exchange: event.exchange,
+            symbol: event.symbol,
+            orderId: event.orderId,
+            clientOid: event.clientOid,
+            requestedPrice: precioTeorico,
+            executedPrice: event.fillPrice,
+            slippagePct,
+            slippageDesfavorablePct,
+            timestamp: event.timestamp
+          }
+        });
+      } catch (err: any) {
+        console.warn(`[ReconciliationEngine] Aviso al registrar auditLog de slippage: ${err.message || err}`);
+      }
+    }
+
+    // 2. Si el broker emisor es Bitget y no maneja persistencia transaccional directa, conciliar en DB
+    if (event.exchange === 'bitget' && event.eventType === 'ORDER_FILLED' && event.fillPrice) {
+      await this.conciliarOrdenBitget(event);
+    }
+  }
+
+  /**
+   * Conciliación legacy para órdenes FILLED de Bitget
+   */
+  private async conciliarOrdenBitget(event: ExecutionEvent): Promise<void> {
+    const { symbol, side, fillPrice, contracts, timestamp } = event;
+    const precioEjecutado = fillPrice!;
 
     try {
-      // 2. Localizar el trade correspondiente en la Base de Datos usando Drizzle ORM
-      // Intentamos buscar por clientOrderId o por el trade abierto más reciente para este símbolo
-      let tradeSeleccionado = null;
-
-      // Buscar trade activo con estado OPEN
       const tradesActivos = await db
         .select()
         .from(trades)
-        .where(
-          and(
-            eq(trades.symbol, symbol),
-            eq(trades.status, 'OPEN')
-          )
-        )
+        .where(and(eq(trades.symbol, symbol), eq(trades.status, 'OPEN'), eq(trades.exchange, 'bitget')))
         .orderBy(desc(trades.entryTime))
         .limit(1);
 
       if (tradesActivos && tradesActivos.length > 0) {
-        tradeSeleccionado = tradesActivos[0];
-      }
-
-      if (tradeSeleccionado) {
-        // Encontró un trade abierto para este activo
-        console.log(`[ReconciliationEngine] Conciliando Trade ID #${tradeSeleccionado.id} encontrado en la base de datos.`);
-
-        // Determinar si es una orden de entrada o de salida (cierre)
-        // Si el lado de la orden coincide con el lado del trade, asumimos que es una entrada o aumento
-        // Si es contrario, es un cierre de posición
+        const tradeSeleccionado = tradesActivos[0];
         const ladoTradeNormalizado = tradeSeleccionado.side === 'LONG' ? 'BUY' : 'SELL';
         const esCierre = side !== ladoTradeNormalizado;
 
         if (esCierre) {
-          // A) PROCESAR CIERRE DE TRADE
           const precioEntrada = Number(tradeSeleccionado.entryPrice);
           const cantidad = Number(tradeSeleccionado.quantity);
-          
-          // FIX C11: Distinguir Gross PnL vs Net PnL (descontando trading fees de entrada + salida)
-          // Bitget taker fee = 0.06% (0.0006)
           const feeRate = 0.0006;
           const feeEntradaUSD = precioEntrada * cantidad * feeRate;
-          const feeSalidaUSD = fillPrice * cantidad * feeRate;
+          const feeSalidaUSD = precioEjecutado * cantidad * feeRate;
           const totalFeesUSD = feeEntradaUSD + feeSalidaUSD;
-
           const multiplicadorPnL = tradeSeleccionado.side === 'LONG' ? 1 : -1;
-          const grossPnL = (fillPrice - precioEntrada) * cantidad * multiplicadorPnL;
+          const grossPnL = (precioEjecutado - precioEntrada) * cantidad * multiplicadorPnL;
           const netPnL = grossPnL - totalFeesUSD;
           const netPnlPct = (precioEntrada * cantidad) > 0 ? (netPnL / (precioEntrada * cantidad)) * 100 : 0;
 
-          // FIX H05: Actualizar todos los trades abiertos coincidentes para este activo en lugar de solo uno
-          for (const trade of tradesActivos) {
-            await db
-              .update(trades)
-              .set({
-                exitPrice: fillPrice.toString(),
-                status: 'CLOSED',
-                pnl: netPnL.toString(),
-                pnlPercentage: netPnlPct.toFixed(4),
-                exitTime: new Date(timestamp)
-              })
-              .where(eq(trades.id, trade.id));
-
-            console.log(`[ReconciliationEngine] [CONCILIACIÓN] ¡Trade #${trade.id} CERRADO exitosamente! Gross PnL: $${grossPnL.toFixed(2)} USD | Net PnL (con fees): $${netPnL.toFixed(2)} USD (${netPnlPct.toFixed(2)}%)`);
-          }
-
-          // Registrar telemetría del cierre y slippage
-          await db.insert(auditLogs).values({
-            agentName: 'Reconciliation',
-            level: 'INFO',
-            message: `Trades de ${symbol} cerrados con éxito en Bitget. Conciliados por WS.`,
-            payload: {
-              symbol,
-              orderId,
-              entryPrice: precioEntrada,
-              exitPrice: fillPrice,
-              slippagePct,
-              grossPnL,
-              totalFeesUSD,
-              netPnL,
-              netPnlPct
+          await db.transaction(async (tx) => {
+            for (const trade of tradesActivos) {
+              await tx
+                .update(trades)
+                .set({
+                  exitPrice: precioEjecutado.toString(),
+                  status: 'CLOSED',
+                  grossPnl: grossPnL.toString(),
+                  fee: totalFeesUSD.toString(),
+                  netPnl: netPnL.toString(),
+                  pnl: netPnL.toString(),
+                  pnlPercentage: netPnlPct.toFixed(4),
+                  closeReason: 'CLOSED_BY_WS_RECONCILIATION',
+                  exitTime: new Date(timestamp)
+                })
+                .where(eq(trades.id, trade.id));
             }
           });
 
+          console.log(`[ReconciliationEngine] [BITGET CONCILIADO] Trade #${tradeSeleccionado.id} CERRADO. Net PnL: $${netPnL.toFixed(2)} USD.`);
         } else {
-          // B) PROCESAR ENTRADA / ACTUALIZACIÓN DE PRECIO REAL DE EJECUCIÓN
           await db
             .update(trades)
             .set({
-              entryPrice: fillPrice.toString(),
+              entryPrice: precioEjecutado.toString(),
               entryTime: new Date(timestamp)
             })
             .where(eq(trades.id, tradeSeleccionado.id));
 
-          console.log(`[ReconciliationEngine] [CONCILIACIÓN] Precio de entrada de Trade #${tradeSeleccionado.id} actualizado a real: ${fillPrice} USD.`);
-
-          // Registrar auditoría de entrada
-          await db.insert(auditLogs).values({
-            agentName: 'Reconciliation',
-            level: 'INFO',
-            message: `Precio de entrada real para el Trade #${tradeSeleccionado.id} conciliado por WS. Slippage calculado: ${slippagePct.toFixed(4)}%`,
-            payload: {
-              tradeId: tradeSeleccionado.id,
-              orderId,
-              symbol,
-              requestedPrice: precioTeorico,
-              executedPrice: fillPrice,
-              slippagePct,
-              slippageDesfavorablePct
-            }
-          });
+          console.log(`[ReconciliationEngine] [BITGET CONCILIADO] Precio de entrada Trade #${tradeSeleccionado.id} actualizado a ${precioEjecutado} USD.`);
         }
-
-      } else {
-        // No hay un trade activo en la base de datos para este símbolo.
-        // Registramos un llenado externo (External Fill) - Útil si se operó directamente en Bitget o por API externa
-        console.log(`[ReconciliationEngine] Llenado externo de orden detectado para ${symbol}. Sin trade local activo. registrando telemetría.`);
-        
-        await db.insert(auditLogs).values({
-          agentName: 'Reconciliation',
-          level: 'WARN',
-          message: `Orden externa FILLED detectada por WebSocket. Sin trade correspondiente registrado en base de datos.`,
-          payload: {
-            orderId,
-            clientOrderId,
-            symbol,
-            side,
-            fillPrice,
-            size,
-            slippagePct
-          }
-        });
       }
-
-    } catch (dbError) {
-      console.error('[ReconciliationEngine] Error crítico de actualización en base de datos durante conciliación:', dbError);
+    } catch (err: any) {
+      console.error('[ReconciliationEngine] Error al conciliar orden Bitget en DB:', err);
     }
   }
 
   /**
-   * Procesa las actualizaciones de posiciones de Bitget para validar correspondencia de cartera.
+   * Retrocompatibilidad para eventos de BitgetWebSocketListener
+   */
+  public async procesarEventoOrden(event: WSOrderEvent): Promise<void> {
+    const unified: ExecutionEvent = {
+      eventType: event.status === 'FILLED' ? 'ORDER_FILLED' :
+                 event.status === 'PARTIALLY_FILLED' ? 'ORDER_PARTIALLY_FILLED' :
+                 event.status === 'CANCELLED' ? 'ORDER_CANCELED' : 'ORDER_SUBMITTED',
+      exchange: 'bitget',
+      symbol: event.symbol,
+      side: event.side,
+      orderId: event.orderId,
+      clientOid: event.clientOrderId,
+      price: event.price,
+      fillPrice: event.fillPrice,
+      contracts: event.size,
+      quantity: event.size,
+      timestamp: event.timestamp || Date.now(),
+      rawPayload: event
+    };
+    await this.procesarEventoEjecucion(unified);
+  }
+
+  /**
+   * Retrocompatibilidad para eventos de posición de Bitget
    */
   public async procesarEventoPosicion(event: WSPositionEvent): Promise<void> {
-    const { symbol, holdSide, totalSize, availableSize, entryPrice, unrealizedPnL, timestamp } = event;
-    
-    console.log(`[ReconciliationEngine] [TELEMETRÍA] Sincronización de Posición: Símbolo: ${symbol} | Lado: ${holdSide} | Tamaño: ${totalSize} | Entrada: ${entryPrice} USD | PnL No Realizado: ${unrealizedPnL} USD`);
+    const { symbol, holdSide, totalSize, entryPrice, timestamp } = event;
+    console.log(`[ReconciliationEngine] [TELEMETRÍA] Sincronización de Posición Bitget: ${symbol} | Lado: ${holdSide} | Tamaño: ${totalSize}`);
 
-    // Auditamos el estado real del exchange para detectar discrepancias ("drift" de balance)
     try {
       if (totalSize === 0) {
-        // Posición cerrada, nos aseguramos de que no queden registros OPEN colgados en la DB
         const tradesColgados = await db
           .select()
           .from(trades)
-          .where(
-            and(
-              eq(trades.symbol, symbol),
-              eq(trades.status, 'OPEN')
-            )
-          );
+          .where(and(eq(trades.symbol, symbol), eq(trades.status, 'OPEN'), eq(trades.exchange, 'bitget')));
 
         if (tradesColgados && tradesColgados.length > 0) {
-          console.warn(`[ReconciliationEngine] [CORRECCIÓN DRIFT] Se detectaron ${tradesColgados.length} trades marcados como OPEN en DB, pero el exchange reporta posición cerrada. Forzando conciliación de cierre preventivo.`);
-          
+          console.warn(`[ReconciliationEngine] [CORRECCIÓN DRIFT] ${tradesColgados.length} trades OPEN en DB, pero Bitget reporta posición cerrada. Forzando cierre.`);
           for (const colgado of tradesColgados) {
             await db
               .update(trades)
               .set({
                 status: 'CLOSED',
                 exitPrice: entryPrice > 0 ? entryPrice.toString() : colgado.entryPrice,
+                closeReason: 'DRIFT_EXCHANGE_POSITION_ZERO',
                 exitTime: new Date()
               })
               .where(eq(trades.id, colgado.id));
-
-            await db.insert(auditLogs).values({
-              agentName: 'Reconciliation',
-              level: 'WARN',
-              message: `Trade #${colgado.id} cerrado automáticamente debido a discrepancia de posición con Bitget (Drift corregido).`,
-              payload: {
-                tradeId: colgado.id,
-                symbol,
-                cause: 'EXCHANGE_POSITION_ZERO'
-              }
-            });
           }
         }
       }
     } catch (err) {
-      console.error('[ReconciliationEngine] Error durante análisis de drift de posiciones:', err);
+      console.error('[ReconciliationEngine] Error en análisis de drift Bitget:', err);
     }
   }
 
   /**
-   * FIX C06: Ejecuta la reconciliación inicial obligatoria al arrancar la aplicación (Startup Reconciliation).
-   * Consulta el estado real del exchange (órdenes y posiciones) y lo sincroniza con la base de datos antes de activar el motor de trading.
+   * Reconciliación obligatoria de arranque (Startup Reconciliation).
+   * Consulta el estado real del exchange (broker activo) y lo reconcilia con PostgreSQL
+   * antes de habilitar el ciclo de trading.
    */
   public async reconcileOnStartup(broker: any, symbol: string = 'BTC/USDT'): Promise<boolean> {
-    console.log(`[ReconciliationEngine] [STARTUP RECOVERY] Iniciando reconciliación obligatoria de arranque para ${symbol}...`);
+    const exchangeName = broker.nombreBroker || broker.exchangeId || 'exchange';
+    const exchangeId = broker.exchangeId || 'kraken';
+    console.log(`[ReconciliationEngine] [STARTUP RECOVERY] Iniciando reconciliación obligatoria de arranque con ${exchangeName} para ${symbol}...`);
+
     try {
-      const exchangePos = await broker.getPosition(symbol);
+      // 1. Si el broker soporta hidratación desde DB (ej. KrakenBroker en Paper Trading), hidratar memoria
+      if (typeof broker.hydrateFromDb === 'function') {
+        await broker.hydrateFromDb();
+      }
+
+      // 2. Consultar posición verificada en el broker
+      let queryVerified = false;
+      let exchangePos: any = null;
+      let queryError: string | undefined;
+
+      if (typeof broker.getVerifiedPosition === 'function') {
+        const queryRes = await broker.getVerifiedPosition(symbol);
+        queryVerified = queryRes.verified;
+        exchangePos = queryRes.position;
+        queryError = queryRes.error;
+      } else {
+        try {
+          exchangePos = await broker.getPosition(symbol);
+          queryVerified = true;
+        } catch (err: any) {
+          queryVerified = false;
+          queryError = err.message || String(err);
+        }
+      }
+
+      // SEGURIDAD CRÍTICA C: Si la consulta no pudo verificarse fehacientemente (error de API o red),
+      // NUNCA interpretar como cuenta plana ni declarar huérfana. Marcar UNKNOWN, registrar error y bloquear.
+      if (!queryVerified) {
+        console.error(
+          `[ReconciliationEngine] [STARTUP RECOVERY FAILED] Falla crítica al consultar ${exchangeName}: ${queryError}. ` +
+          `No se puede verificar el estado de la cuenta. Conservando todas las posiciones en DB y bloqueando nuevas órdenes.`
+        );
+
+        try {
+          await db.update(positions).set({
+            protectionStatus: 'UNKNOWN',
+            lastProtectionValidation: new Date(),
+            updatedAt: new Date()
+          }).where(and(eq(positions.symbol, symbol), eq(positions.exchange, exchangeId), eq(positions.status, 'OPEN')));
+
+          await db.insert(auditLogs).values({
+            agentName: 'Reconciliation',
+            level: 'ERROR',
+            message: `ALERTA CRÍTICA: Fallo al consultar posiciones en ${exchangeName}. Estado marcado UNKNOWN. DB conservada íntegramente.`,
+            payload: { symbol, exchange: exchangeId, error: queryError }
+          });
+        } catch (dbErr: any) {
+          console.warn(`[ReconciliationEngine] Aviso al registrar fallo en DB: ${dbErr.message || dbErr}`);
+        }
+
+        return false; // Retornar false para que EngineScheduler pase a FAILED_SAFE
+      }
+
+      // 3. Consultar posiciones y trades activos en DB para este exchange y símbolo
+      let dbPositions: any[] = [];
       let dbTrades: any[] = [];
       try {
+        dbPositions = await db
+          .select()
+          .from(positions)
+          .where(and(eq(positions.symbol, symbol), eq(positions.exchange, exchangeId), eq(positions.status, 'OPEN')));
+
         dbTrades = await db
           .select()
           .from(trades)
-          .where(and(eq(trades.symbol, symbol), eq(trades.status, 'OPEN')));
+          .where(and(eq(trades.symbol, symbol), eq(trades.exchange, exchangeId), eq(trades.status, 'OPEN')));
       } catch (dbErr: any) {
-        console.warn(`[ReconciliationEngine] [STARTUP RECOVERY] Base de datos no disponible localmente para consulta de trades: ${dbErr.message || dbErr}`);
+        console.warn(`[ReconciliationEngine] [STARTUP RECOVERY] Error al consultar PostgreSQL: ${dbErr.message || dbErr}`);
       }
 
+      // Caso A: El exchange reporta posición plana VERIFICADA (0 contratos o null verificado)
       if (!exchangePos || Math.abs(exchangePos.size) === 0) {
-        if (dbTrades.length > 0) {
-          console.warn(`[ReconciliationEngine] [STARTUP RECOVERY] Encontrados ${dbTrades.length} trades OPEN en DB pero 0 posición en Bitget. Sincronizando estado a CLOSED.`);
-          for (const t of dbTrades) {
-            try {
-              await db.update(trades).set({ status: 'CLOSED', exitTime: new Date() }).where(eq(trades.id, t.id));
-            } catch (uErr) {}
+        if (dbPositions.length > 0 || dbTrades.length > 0) {
+          console.warn(
+            `[ReconciliationEngine] [STARTUP RECOVERY DRIFT] ${dbPositions.length} posiciones y ${dbTrades.length} trades OPEN en DB, pero ${exchangeName} reporta 0 exposición. Sincronizando a CLOSED.`
+          );
+
+          await db.transaction(async (tx) => {
+            for (const pos of dbPositions) {
+              await tx
+                .update(positions)
+                .set({
+                  status: 'CLOSED',
+                  closeReason: 'STARTUP_RECONCILIATION_DRIFT',
+                  closedAt: new Date(),
+                  updatedAt: new Date()
+                })
+                .where(eq(positions.id, pos.id));
+            }
+
+            for (const t of dbTrades) {
+              await tx
+                .update(trades)
+                .set({
+                  status: 'CLOSED',
+                  closeReason: 'STARTUP_RECONCILIATION_DRIFT',
+                  exitTime: new Date()
+                })
+                .where(eq(trades.id, t.id));
+            }
+          });
+
+          await db.insert(auditLogs).values({
+            agentName: 'Reconciliation',
+            level: 'WARN',
+            message: `Discrepancia de arranque resuelta: posiciones huérfanas en DB cerradas por ausencia en ${exchangeName}.`,
+            payload: {
+              symbol,
+              exchange: exchangeId,
+              closedPositions: dbPositions.length,
+              closedTrades: dbTrades.length
+            }
+          });
+        }
+        console.log(`[ReconciliationEngine] [STARTUP RECOVERY] Sincronización completa: Sin posiciones abiertas en ${exchangeName}.`);
+      } else {
+        // Caso B: El exchange reporta una posición activa
+        console.log(
+          `[ReconciliationEngine] [STARTUP RECOVERY] Posición activa detectada en ${exchangeName}: ${exchangePos.holdSide?.toUpperCase()} ${Math.abs(exchangePos.size)} @ ${exchangePos.entryPrice} USD.`
+        );
+
+        // Si no existía en DB, persistir la posición detectada para reconciliar la cartera
+        if (dbPositions.length === 0) {
+          console.log(`[ReconciliationEngine] [STARTUP RECOVERY] Posición de ${exchangeName} no encontrada en DB. Registrando posición recuperada...`);
+          try {
+            const sideNorm = (exchangePos.holdSide || 'long').toUpperCase() === 'SHORT' ? 'SHORT' : 'LONG';
+            const contracts = Math.abs(exchangePos.size);
+            const entryPrice = exchangePos.entryPrice || 0;
+            const nominal = contracts;
+            const margin = nominal / 10;
+            const coinQty = entryPrice > 0 ? contracts / entryPrice : 0;
+
+            await db.insert(positions).values({
+              userId: 1,
+              symbol,
+              exchange: exchangeId,
+              side: sideNorm,
+              status: 'OPEN',
+              contracts: contracts.toString(),
+              quantity: coinQty.toFixed(6),
+              nominal: nominal.toString(),
+              margin: margin.toString(),
+              leverage: 10,
+              entryPrice: entryPrice.toString(),
+              unrealizedPnl: (exchangePos.unrealizedPnl || 0).toString(),
+              realizedPnl: '0',
+              closeReason: 'RECOVERED_ON_STARTUP',
+              openedAt: new Date()
+            });
+          } catch (insertErr: any) {
+            console.warn(`[ReconciliationEngine] Error al registrar posición recuperada en DB: ${insertErr.message || insertErr}`);
           }
         }
-        console.log(`[ReconciliationEngine] [STARTUP RECOVERY] Sincronización completa: Sin posiciones abiertas en el exchange.`);
-      } else {
-        console.log(`[ReconciliationEngine] [STARTUP RECOVERY] Posición activa detectada en Bitget: ${exchangePos.holdSide?.toUpperCase()} ${Math.abs(exchangePos.size)} @ ${exchangePos.entryPrice} USD.`);
       }
+
       return true;
     } catch (e: any) {
       console.error(`[ReconciliationEngine] [STARTUP RECOVERY ERROR] Error en la reconciliación inicial de arranque:`, e.message);
       return false;
     }
   }
-
 }

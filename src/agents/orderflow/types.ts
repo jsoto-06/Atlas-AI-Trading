@@ -38,4 +38,5 @@ export interface OrderFlowAnalystOutput {
     askSz: 'REAL' | 'DEFAULT';
     holdingAmount: 'REAL' | 'DEFAULT';
   };
+  metadata?: import('../../providers/types.ts').MarketDataMetadata;
 }

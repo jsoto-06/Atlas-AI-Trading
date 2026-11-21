@@ -7,7 +7,8 @@ import { BaseAgent } from '../base-agent.ts';
 import { AgentName, AgentAssessment } from '../../types.ts';
 import { LiquidationAnalystOutput, LiquidationPool, SqueezeRiskType } from './types.ts';
 import { GoogleGenAI, Type } from '@google/genai';
-import { mapSymbol, getProductType } from '../../execution/brokers/bitget-utils.ts';
+import { MarketDataFactory } from '../../providers/market-data-factory.ts';
+import { UnifiedOrderBook, UnifiedTicker } from '../../providers/types.ts';
 
 let aiInstance: GoogleGenAI | null = null;
 
@@ -30,72 +31,30 @@ function getGeminiClient(): GoogleGenAI | null {
 }
 
 interface MemoryCacheEntry {
-  dom: any;
-  ticker: any;
+  dom: UnifiedOrderBook;
+  ticker: UnifiedTicker;
   timestamp: number;
 }
 
 /**
  * Agente de Monitoreo de Zonas de Liquidación y Liquidez Magnética (Liquidation Agent).
  * Identifica grupos (pools) de alta densidad de órdenes apalancadas en el mercado de derivados.
- * Evalúa los riesgos de estrangulamiento de posiciones (Short / Long Squeezes) y utiliza
- * procesamiento cognitivo avanzado mediante Gemini para categorizar si los picos de liquidación
- * y barridos representan "claudicación" de minoristas o trampas institucionales (Spring/Upthrust de Wyckoff).
+ * Evalúa los riesgos de estrangulamiento de posiciones (Short / Long Squeezes).
+ * Si el exchange activo no dispone de fuente nativa de liquidaciones (ej. Kraken Futures),
+ * declara explícitamente su indisponibilidad sin aproximaciones silenciosas ni llamadas a terceros.
  */
 export class LiquidationAgent extends BaseAgent {
   public readonly name: AgentName = 'Liquidation';
-  public readonly isFastLoop: boolean = false; // Agente Slow-Loop cognitivo (evaluación profunda Wyckoff)
+  public readonly isFastLoop: boolean = false;
 
   private memoryCache: Map<string, MemoryCacheEntry> = new Map();
-  private readonly CACHE_TTL_MS = 30000; // 30 seconds memory cache
-
-  private async fetchMarketDepthAndTicker(symbol: string): Promise<{ dom: any; ticker: any }> {
-    const cleanSymbol = symbol.replace('/', '').toUpperCase();
-    const productType = 'USDT-FUTURES';
-
-    const depthUrl = `https://api.bitget.com/api/v2/mix/market/merge-depth?symbol=${cleanSymbol}&productType=${productType}&limit=50`;
-    const tickerUrl = `https://api.bitget.com/api/v2/mix/market/ticker?symbol=${cleanSymbol}&productType=${productType}`;
-
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 5000); // 5 seconds timeout
-
-    try {
-      const [depthResponse, tickerResponse] = await Promise.all([
-        fetch(depthUrl, { signal: controller.signal }),
-        fetch(tickerUrl, { signal: controller.signal })
-      ]);
-      clearTimeout(timeoutId);
-
-      if (!depthResponse.ok || !tickerResponse.ok) {
-        throw new Error(`Failed to fetch order book for liquidation. Depth: ${depthResponse.status}, Ticker: ${tickerResponse.status}`);
-      }
-
-      const depthJson = await depthResponse.json();
-      const tickerJson = await tickerResponse.json();
-
-      if (depthJson.code !== '00000' || !depthJson.data) {
-        throw new Error(`Bitget depth API error: ${depthJson.code}`);
-      }
-      if (tickerJson.code !== '00000' || !tickerJson.data || tickerJson.data.length === 0) {
-        throw new Error(`Bitget ticker API error: ${tickerJson.code}`);
-      }
-
-      return {
-        dom: depthJson.data,
-        ticker: tickerJson.data[0]
-      };
-    } catch (error) {
-      clearTimeout(timeoutId);
-      console.error(`[LiquidationAgent] Failed fetching market data from Bitget:`, error);
-      throw error;
-    }
-  }
+  private readonly CACHE_TTL_MS = 30000;
 
   /**
    * Estima de forma realista el mapa de calor de liquidaciones usando el apalancamiento retail típico (20x, 50x, 100x)
-   * mapeado sobre la profundidad real (DOM) y volumen del ticker de Bitget.
+   * mapeado sobre la profundidad real (DOM) y volumen del ticker del exchange activo.
    */
-  private estimarMapaLiquidaciones(precioActual: number, dom: any, ticker: any): {
+  private estimarMapaLiquidaciones(precioActual: number, dom: UnifiedOrderBook, ticker: UnifiedTicker): {
     volumenLiquidaciones24h: { longsUSD: number; shortsUSD: number; totalUSD: number };
     piscinasLiquidezMagnetica: LiquidationPool[];
     squeezeRisk: SqueezeRiskType;
@@ -103,46 +62,30 @@ export class LiquidationAgent extends BaseAgent {
     const asks = dom?.asks || [];
     const bids = dom?.bids || [];
 
-    // Volumen operado en 24h real en USD
-    const usdVolume24h = parseFloat(ticker.usdtVolume) || 100000000; 
-
-    // Estimación empírica: el volumen de liquidación acumulado de 24h suele representar cerca del 0.05% al 0.15% del volumen de futuros
+    const usdVolume24h = (ticker.volume24h * precioActual) || 100000000; 
     const totalLiquidacionesEst = usdVolume24h * 0.001; 
-    const skewLados = bids.length > asks.length ? 0.6 : 0.4; // sesgo por la liquidez actual
+    const skewLados = bids.length > asks.length ? 0.6 : 0.4;
 
     const longsUSD = Math.round(totalLiquidacionesEst * skewLados);
     const shortsUSD = Math.round(totalLiquidacionesEst * (1 - skewLados));
     const totalUSD = longsUSD + shortsUSD;
 
-    // Calcular el volumen de órdenes límite real promedio en el DOM
     let sumBidUSD = 0;
-    bids.forEach((b: any[]) => sumBidUSD += parseFloat(b[0]) * parseFloat(b[1]));
+    bids.forEach((b) => sumBidUSD += b[0] * b[1]);
     const avgBidLevelUSD = bids.length > 0 ? sumBidUSD / bids.length : 10000;
 
     let sumAskUSD = 0;
-    asks.forEach((a: any[]) => sumAskUSD += parseFloat(a[0]) * parseFloat(a[1]));
+    asks.forEach((a) => sumAskUSD += a[0] * a[1]);
     const avgAskLevelUSD = asks.length > 0 ? sumAskUSD / asks.length : 10000;
 
-    // 100x leverage: +-1% del precio actual
-    // 50x leverage: +-2% del precio actual
-    // 20x leverage: +-5% del precio actual
-    
-    // Estimación de los pools de liquidación: combinamos los tamaños de órdenes límite reales del DOM
-    // con un multiplicador de futuros retail (típicamente de 15x a 40x del tamaño de órdenes en el spot/límite)
     const factorApalancamientoFuturos = 35; 
 
-    // Piscina 100x Longs: [precioActual * 0.985, precioActual * 0.995] (-1%)
     const vol100xLongs = Math.round(avgBidLevelUSD * factorApalancamientoFuturos * 1.5);
-    // Piscina 50x Longs: [precioActual * 0.975, precioActual * 0.984] (-2%)
     const vol50xLongs = Math.round(avgBidLevelUSD * factorApalancamientoFuturos * 2.5);
-    // Piscina 20x Longs: [precioActual * 0.945, precioActual * 0.965] (-5%)
     const vol20xLongs = Math.round(avgBidLevelUSD * factorApalancamientoFuturos * 4.0);
 
-    // Piscina 100x Shorts: [precioActual * 1.005, precioActual * 1.015] (+1%)
     const vol100xShorts = Math.round(avgAskLevelUSD * factorApalancamientoFuturos * 1.5);
-    // Piscina 50x Shorts: [precioActual * 1.016, precioActual * 1.025] (+2%)
     const vol50xShorts = Math.round(avgAskLevelUSD * factorApalancamientoFuturos * 2.5);
-    // Piscina 20x Shorts: [precioActual * 1.045, precioActual * 1.055] (+5%)
     const vol20xShorts = Math.round(avgAskLevelUSD * factorApalancamientoFuturos * 3.5);
 
     const piscinasLiquidezMagnetica: LiquidationPool[] = [
@@ -202,18 +145,14 @@ export class LiquidationAgent extends BaseAgent {
       }
     ];
 
-    // Ordenar por densidad para identificar los polos gravitatorios de liquidez magnética
-    piscinasLiquidezMagnetica.sort((a, b) => b.volumenEstimadoUSD - a.volumenEstimadoUSD);
-
-    // Calcular el riesgo de Squeeze
-    const totalLongPoolsUSD = vol100xLongs + vol50xLongs + vol20xLongs;
-    const totalShortPoolsUSD = vol100xShorts + vol50xShorts + vol20xShorts;
-
     let squeezeRisk: SqueezeRiskType = 'NEUTRAL';
-    if (totalLongPoolsUSD > totalShortPoolsUSD * 1.4) {
-      squeezeRisk = 'HIGH_LONG_SQUEEZE'; // Riesgo alto de barrido descendente de longs
-    } else if (totalShortPoolsUSD > totalLongPoolsUSD * 1.4) {
-      squeezeRisk = 'HIGH_SHORT_SQUEEZE'; // Riesgo alto de barrido ascendente de shorts
+    const totalShortsCercanosUSD = vol100xShorts + vol50xShorts;
+    const totalLongsCercanosUSD = vol100xLongs + vol50xLongs;
+
+    if (totalShortsCercanosUSD > totalLongsCercanosUSD * 1.35) {
+      squeezeRisk = 'HIGH_SHORT_SQUEEZE';
+    } else if (totalLongsCercanosUSD > totalShortsCercanosUSD * 1.35) {
+      squeezeRisk = 'HIGH_LONG_SQUEEZE';
     }
 
     return {
@@ -223,20 +162,18 @@ export class LiquidationAgent extends BaseAgent {
     };
   }
 
-  /**
-   * Ejecuta un análisis determinista secundario si Gemini no está configurado o falla.
-   */
   private ejecutarAnalisisFallback(
     raw: any,
     symbol: string,
-    timeframe: string
+    timeframe: string,
+    exchangeName: string
   ): LiquidationAnalystOutput {
-    console.log('[LiquidationAgent] Ejecutando diagnóstico local de piscinas de liquidación real (Modo Fallback)...');
+    console.log(`[LiquidationAgent] Ejecutando diagnóstico local de piscinas de liquidación (${exchangeName})...`);
 
     const scoreConsolidado = raw.squeezeRisk === 'HIGH_LONG_SQUEEZE' ? -40 : raw.squeezeRisk === 'HIGH_SHORT_SQUEEZE' ? 40 : 10;
     
     const principalPool = raw.piscinasLiquidezMagnetica[0];
-    const justificacionConsolidada = `Análisis de microestructura y liquidaciones teóricas completado con éxito sobre el libro de órdenes real de Bitget. ` +
+    const justificacionConsolidada = `Análisis de microestructura y liquidaciones teóricas completado con éxito sobre el libro de órdenes de ${exchangeName}. ` +
       `La piscina con mayor densidad se encuentra a $${principalPool.rangoPrecio.bajo.toLocaleString()} - $${principalPool.rangoPrecio.alto.toLocaleString()} ` +
       `con un volumen estimado de $${principalPool.volumenEstimadoUSD.toLocaleString()} (${principalPool.distanciaPrecioPct}% de distancia, densidad ${principalPool.densidad}). ` +
       `Volumen total estimado de liquidaciones en 24h: $${raw.volumenLiquidaciones24h.totalUSD.toLocaleString()}. ` +
@@ -258,16 +195,60 @@ export class LiquidationAgent extends BaseAgent {
   }
 
   /**
-   * Analiza las zonas de liquidaciones reales utilizando Gemini.
+   * Analiza las zonas de liquidaciones reales utilizando el proveedor del exchange seleccionado.
    */
   public async analyze(symbol: string, timeframe: string): Promise<void> {
-    console.log(`[LiquidationAgent] Analizando liquidez magnética y liquidación en tiempo real para ${symbol}:${timeframe}...`);
+    const provider = MarketDataFactory.getProvider();
+    console.log(`[LiquidationAgent] Analizando liquidez magnética para ${symbol}:${timeframe} en ${provider.exchange.toUpperCase()}...`);
     const now = Date.now();
 
-    let dom: any = null;
-    let ticker: any = null;
+    // 1. Consultar disponibilidad formal de liquidaciones en el exchange activo
+    let liquidationsData;
+    try {
+      liquidationsData = await provider.getLiquidations(symbol);
+    } catch (err: any) {
+      console.error(`[LiquidationAgent] Error al consultar liquidaciones de ${provider.exchange}:`, err);
+      const assessment: AgentAssessment = {
+        agentName: this.name,
+        timestamp: Date.now(),
+        score: 0,
+        confidence: 0,
+        data: {
+          dataSource: 'UNAVAILABLE',
+          exchange: provider.exchange,
+          error: err.message || String(err)
+        },
+        justification: `El agente Liquidation no pudo consultar liquidaciones en ${provider.exchange.toUpperCase()}.`
+      };
+      this.blackboard.writeAssessment(symbol, timeframe, assessment);
+      return;
+    }
 
-    // 1. Obtener datos reales de Bitget
+    // 2. Si el exchange NO dispone de fuente compatible (ej. Kraken Futures), declarar formalmente no disponible
+    if (!liquidationsData.isAvailable) {
+      console.warn(`[LiquidationAgent] Fuente de liquidación no disponible en ${provider.exchange.toUpperCase()}: ${liquidationsData.unavailabilityReason}`);
+      const assessment: AgentAssessment = {
+        agentName: this.name,
+        timestamp: Date.now(),
+        score: 0,
+        confidence: 0,
+        data: {
+          dataSource: 'UNAVAILABLE',
+          isAvailable: false,
+          exchange: provider.exchange,
+          reason: liquidationsData.unavailabilityReason || 'Feed no soportado por el exchange activo',
+          metadata: liquidationsData.metadata
+        },
+        justification: `El agente Liquidation declara que la fuente de datos de liquidación no está disponible de forma nativa en ${provider.exchange.toUpperCase()}. No se aplican fallbacks cruzados ni aproximaciones silenciosas.`
+      };
+      this.blackboard.writeAssessment(symbol, timeframe, assessment);
+      return;
+    }
+
+    // 3. Obtener OrderBook y Ticker del exchange compatible
+    let dom: UnifiedOrderBook;
+    let ticker: UnifiedTicker;
+
     const cacheKey = symbol;
     const cached = this.memoryCache.get(cacheKey);
     if (cached && (now - cached.timestamp < this.CACHE_TTL_MS)) {
@@ -275,23 +256,25 @@ export class LiquidationAgent extends BaseAgent {
       ticker = cached.ticker;
     } else {
       try {
-        const data = await this.fetchMarketDepthAndTicker(symbol);
-        dom = data.dom;
-        ticker = data.ticker;
+        [dom, ticker] = await Promise.all([
+          provider.getOrderBook(symbol, 50),
+          provider.getTicker(symbol)
+        ]);
         this.memoryCache.set(cacheKey, { dom, ticker, timestamp: now });
-      } catch (error) {
-        console.error(`[LiquidationAgent] Falló crítico al consultar Bitget:`, error);
+      } catch (error: any) {
+        console.error(`[LiquidationAgent] Falló crítico al consultar ${provider.exchange}:`, error);
         
         const assessment: AgentAssessment = {
           agentName: this.name,
           timestamp: Date.now(),
           score: 0,
-          confidence: 0.1,
+          confidence: 0,
           data: { 
             dataSource: 'UNAVAILABLE',
+            exchange: provider.exchange,
             error: error instanceof Error ? error.message : String(error)
           },
-          justification: `El agente Liquidation no pudo recuperar la profundidad del order book en tiempo real de Bitget.`
+          justification: `El agente Liquidation no pudo recuperar la profundidad del order book en tiempo real de ${provider.exchange.toUpperCase()}.`
         };
 
         this.blackboard.writeAssessment(symbol, timeframe, assessment);
@@ -299,7 +282,7 @@ export class LiquidationAgent extends BaseAgent {
       }
     }
 
-    // 2. Validación de datos insuficientes (Checklist item #1)
+    // 4. Validación de datos insuficientes (mínimo 5 niveles)
     if (!dom || !dom.bids || dom.bids.length < 5 || !dom.asks || dom.asks.length < 5) {
       console.warn(`[LiquidationAgent] Datos de profundidad insuficientes para estimar liquidaciones para ${symbol}.`);
 
@@ -307,33 +290,35 @@ export class LiquidationAgent extends BaseAgent {
         agentName: this.name,
         timestamp: Date.now(),
         score: 0,
-        confidence: 0.1,
+        confidence: 0,
         data: { 
           dataSource: 'INSUFFICIENT_DATA',
           bidsCount: dom?.bids?.length || 0,
-          asksCount: dom?.asks?.length || 0
+          asksCount: dom?.asks?.length || 0,
+          metadata: dom?.metadata
         },
-        justification: `El agente Liquidation no tiene datos suficientes en el libro de órdenes (mínimo 5 niveles requeridos).`
+        justification: `El agente Liquidation no tiene datos suficientes en el libro de órdenes de ${provider.exchange.toUpperCase()} (mínimo 5 niveles requeridos).`
       };
 
       this.blackboard.writeAssessment(symbol, timeframe, assessment);
       return;
     }
 
-    // 3. Estimar mapa de calor de liquidaciones real
-    const precioActual = parseFloat(ticker.lastPr);
+    // 5. Estimar mapa de calor de liquidaciones
+    const precioActual = ticker.price;
     if (isNaN(precioActual) || precioActual <= 0) {
-      console.error(`[LiquidationAgent] Invalid ticker last price for ${symbol}: ${ticker.lastPr}`);
+      console.error(`[LiquidationAgent] Precio actual inválido para ${symbol}: ${ticker.price}`);
       const assessment: AgentAssessment = {
         agentName: this.name,
         timestamp: Date.now(),
         score: 0,
-        confidence: 0.1,
+        confidence: 0,
         data: { 
           dataSource: 'UNAVAILABLE',
+          metadata: ticker.metadata,
           error: `Precio actual inválido o no disponible para ${symbol}`
         },
-        justification: `El agente Liquidation no pudo proceder debido a que el precio actual no es un número válido (${ticker.lastPr}).`
+        justification: `El agente Liquidation no pudo proceder debido a que el precio actual no es un número válido (${ticker.price}).`
       };
       this.blackboard.writeAssessment(symbol, timeframe, assessment);
       return;
@@ -346,27 +331,23 @@ export class LiquidationAgent extends BaseAgent {
 
     if (client) {
       try {
-        console.log('[LiquidationAgent] Invocando Gemini para la decodificación estructural de liquidaciones reales (Esquema Wyckoff)...');
+        console.log(`[LiquidationAgent] Invocando Gemini para decodificación estructural de liquidaciones (${provider.exchange.toUpperCase()})...`);
 
         const systemPrompt = `Eres un experto en microestructura de mercado, trading de orden de flujo y analista sénior en derivados.
 Tu especialidad consiste en interpretar cómo las instituciones manipulan las piscinas de liquidación minorista para acumular o distribuir (Esquema de Wyckoff: Spring, Upthrust, Test, Liquidity Sweeps).
-Analiza los datos de liquidaciones reales estimadas y piscinas magnéticas recopilados para el par ${symbol} en la temporalidad ${timeframe}, y determina:
+Analiza los datos de liquidaciones reales estimadas y piscinas magnéticas recopilados para el par ${symbol} en la temporalidad ${timeframe} de ${provider.exchange.toUpperCase()}, y determina:
 1. Si los picos de liquidaciones teóricas representan claudicación de minoristas o una trampa institucional deliberada para tomar liquidez.
 2. Identifica si existe riesgo de un Short Squeeze o Long Squeeze.
 3. Evalúa si el patrón es concordante con un Spring de Wyckoff (barrido de mínimos con reversión alcista) o un Upthrust (barrido de máximos con reversión bajista).
 4. Determina si el precio actual se siente atraído de manera gravitatoria a los pools de liquidez más densos cercanos.
-5. Asigna un score cuantitativo unificado para el Blackboard entre -100 (inminente barrido en cascada de longs / pánico bajista) y +100 (inminente short squeeze masivo / catalizador alcista).
-6. Proporciona tu nivel de confianza y redacta un informe analítico sumamente profesional en CASTELLANO.
-
-Reglas críticas de negocio:
-- Devuelve la respuesta estrictamente adaptada al esquema JSON indicado.
-- Todo texto explicativo, justificaciones y narrativas deben ser estrictamente en CASTELLANO.`;
+5. Asigna un score cuantitativo unificado para el Blackboard entre -100 y +100.
+6. Proporciona tu nivel de confianza y redacta un informe analítico sumamente profesional en CASTELLANO.`;
 
         const response = await client.models.generateContent({
           model: 'gemini-2.5-flash',
           contents: [
             {
-              text: `Métricas de derivados y Pools de Liquidación basados en el libro de órdenes en tiempo real de Bitget:\n${JSON.stringify({ precioActual, ...rawData }, null, 2)}`
+              text: `Métricas de derivados y Pools de Liquidación basados en el libro de órdenes en tiempo real de ${provider.exchange.toUpperCase()}:\n${JSON.stringify({ precioActual, ...rawData }, null, 2)}`
             }
           ],
           config: {
@@ -379,21 +360,10 @@ Reglas críticas de negocio:
                   type: Type.STRING,
                   enum: ['HIGH_LONG_SQUEEZE', 'HIGH_SHORT_SQUEEZE', 'NEUTRAL']
                 },
-                stopHuntingPatronDetectado: {
-                  type: Type.BOOLEAN,
-                  description: 'Indica si se detecta un patrón de Wyckoff (Spring/Upthrust/Stop Hunt)'
-                },
-                scoreConsolidado: {
-                  type: Type.INTEGER,
-                  description: 'Puntuación consolidada final de -100 a +100 para el Blackboard'
-                },
-                confianza: {
-                  type: Type.NUMBER
-                },
-                justificacionConsolidada: {
-                  type: Type.STRING,
-                  description: 'Informe estructural profundo de liquidaciones y análisis Wyckoff escrito en castellano.'
-                }
+                stopHuntingPatronDetectado: { type: Type.BOOLEAN },
+                scoreConsolidado: { type: Type.NUMBER },
+                confianza: { type: Type.NUMBER },
+                justificacionConsolidada: { type: Type.STRING }
               },
               required: [
                 'squeezeRisk',
@@ -423,17 +393,20 @@ Reglas críticas de negocio:
           stopHuntingPatronDetectado: data.stopHuntingPatronDetectado,
           scoreConsolidado: Math.max(-100, Math.min(100, data.scoreConsolidado)),
           confianza: data.confianza,
-          justificacionConsolidada: data.justificacionConsolidada
+          justificacionConsolidada: data.justificacionConsolidada,
+          metadata: liquidationsData.metadata
         };
 
         console.log('[LiquidationAgent] Análisis cognitivo de derivados y liquidación completado.');
       } catch (geminiError) {
         console.warn('[LiquidationAgent] Error al invocar Gemini, recurriendo a fallback determinista:', geminiError);
-        output = this.ejecutarAnalisisFallback(rawData, symbol, timeframe);
+        output = this.ejecutarAnalisisFallback(rawData, symbol, timeframe, provider.exchange.toUpperCase());
+        output.metadata = liquidationsData.metadata;
       }
     } else {
       console.log('[LiquidationAgent] GEMINI_API_KEY no configurado. Ejecutando fallback directo...');
-      output = this.ejecutarAnalisisFallback(rawData, symbol, timeframe);
+      output = this.ejecutarAnalisisFallback(rawData, symbol, timeframe, provider.exchange.toUpperCase());
+      output.metadata = liquidationsData.metadata;
     }
 
     // Registrar en Blackboard
@@ -447,6 +420,6 @@ Reglas críticas de negocio:
     };
 
     this.blackboard.writeAssessment(symbol, timeframe, assessment);
-    console.log(`[LiquidationAgent] Registro exitoso en Blackboard para ${symbol}:${timeframe} con score real: ${output.scoreConsolidado}`);
+    console.log(`[LiquidationAgent] Registro exitoso en Blackboard para ${symbol}:${timeframe} con score: ${output.scoreConsolidado} (${provider.exchange})`);
   }
 }

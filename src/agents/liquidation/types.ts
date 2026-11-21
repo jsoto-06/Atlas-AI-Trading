@@ -28,4 +28,5 @@ export interface LiquidationAnalystOutput {
   scoreConsolidado: number; // -100 a +100 para la pizarra
   confianza: number; // 0.0 a 1.0
   justificacionConsolidada: string;
+  metadata?: import('../../providers/types.ts').MarketDataMetadata;
 }

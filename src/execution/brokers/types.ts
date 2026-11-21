@@ -4,6 +4,9 @@
  */
 
 import { OrderRequest, ExecutionResult } from '../types.ts';
+import { ProtectiveOrderRequest, ProtectiveOrdersResult } from '../protection/types.ts';
+
+export type { ProtectiveOrderRequest, ProtectiveOrdersResult };
 
 export type ExchangeId = 'bitget' | 'kraken' | 'hyperliquid' | 'mock';
 
@@ -14,6 +17,32 @@ export interface PositionInfo {
   holdSide?: string;
   rawSymbol?: string;
   marginCoin?: string;
+  stopLoss?: number;
+  takeProfit?: number;
+  protectionStatus?: string;
+  protectionMethod?: string;
+  slOrderId?: string;
+  tpOrderId?: string;
+  lastValidated?: number;
+  queryVerified?: boolean;
+}
+
+export interface ProtectiveOrderIds {
+  slOrderId?: string;
+  tpOrderId?: string;
+}
+
+export interface ProtectiveCancellationResult {
+  slCancelled?: boolean;
+  tpCancelled?: boolean;
+  success: boolean;
+  errors?: string[];
+}
+
+export interface PositionQueryResult {
+  verified: boolean;
+  position: PositionInfo | null;
+  error?: string;
 }
 
 export interface TickerInfo {
@@ -79,6 +108,27 @@ export interface IExchangeBroker {
    * Cierra de forma inmediata cualquier posición abierta para un símbolo.
    */
   closePosition(symbol: string): Promise<ExecutionResult>;
+
+  /**
+   * Configura órdenes protectoras (Stop Loss y Take Profit) para una posición.
+   */
+  setupProtectiveOrders?(request: ProtectiveOrderRequest): Promise<ProtectiveOrdersResult>;
+
+  /**
+   * Cancela una orden individual por su orderId o clientOid.
+   * Garantiza que órdenes manuales o de otras estrategias nunca se toquen.
+   */
+  cancelIndividualOrder?(symbol: string, orderIdOrClientOid: string): Promise<boolean>;
+
+  /**
+   * Cancela exclusivamente las órdenes protectoras (slOrderId y/o tpOrderId) pertenecientes a una posición.
+   */
+  cancelProtectiveOrders?(symbol: string, orderIds?: ProtectiveOrderIds): Promise<ProtectiveCancellationResult>;
+
+  /**
+   * Consulta fehacientemente la posición en el exchange y valida si la respuesta es verificada.
+   */
+  getVerifiedPosition?(symbol: string): Promise<PositionQueryResult>;
 
   /**
    * Consulta el estado de una orden en el exchange mediante clientOid idempotente.

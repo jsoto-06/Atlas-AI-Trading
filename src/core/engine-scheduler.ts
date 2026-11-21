@@ -20,7 +20,8 @@ import { OrderRouter } from '../execution/order-router.ts';
 import { IExchangeBroker } from '../execution/brokers/types.ts';
 import { BrokerFactory } from '../execution/brokers/broker-factory.ts';
 import { ReconciliationEngine } from '../execution/reconciliation-engine.ts';
-import { mapSymbol, getProductType } from '../execution/brokers/bitget-utils.ts';
+import { PositionProtectionManager } from '../execution/protection/position-protection-manager.ts';
+import { MarketDataFactory } from '../providers/market-data-factory.ts';
 import { RiskManagerAnalystOutput } from '../agents/risk/types.ts';
 import { MarketStateSnapshot } from '../types.ts';
 import { db } from '../db/index.ts';
@@ -201,6 +202,9 @@ export class EngineScheduler {
       // 2. Reconciliación de órdenes no resueltas en OrderManager
       await this.orderRouter.getOrderManager().loadAndResolveUnresolvedOrders();
 
+      // 3. Hidratación de protecciones unificadas de posiciones (SL/TP) desde DB
+      await PositionProtectionManager.getInstance().hydrateFromDb();
+
       // Transición a READY y luego TRADING
       this.state = 'READY';
       console.log(`[EngineScheduler] [STARTUP] Reconciliación completada con éxito. Estado: ${this.state}`);
@@ -250,7 +254,7 @@ export class EngineScheduler {
   }
 
   /**
-   * Obtiene un snapshot de mercado resiliente usando el broker activo o fallbacks públicos (Bitget / Kraken).
+   * Obtiene un snapshot de mercado resiliente usando el broker activo o el proveedor de datos unificado.
    */
   private async fetchMarketSnapshot(symbol: string): Promise<MarketStateSnapshot> {
     // 1. Intentar con el broker activo configurado
@@ -269,61 +273,25 @@ export class EngineScheduler {
         }
       }
     } catch (brokerErr: any) {
-      console.warn(`[EngineScheduler] Broker getTicker falló (${brokerErr.message}). Probando fallback...`);
+      console.warn(`[EngineScheduler] Broker getTicker falló (${brokerErr.message}). Probando MarketDataFactory...`);
     }
 
-    // 2. Fallback: Bitget Market Ticker público
+    // 2. Usar proveedor centralizado del exchange activo
     try {
-      const mappedSymbol = mapSymbol(symbol);
-      const productType = getProductType();
-      const url = `https://api.bitget.com/api/v2/mix/market/ticker?symbol=${mappedSymbol}&productType=${productType}`;
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 5000);
-      const response = await fetch(url, { signal: controller.signal });
-      clearTimeout(timeoutId);
-
-      if (response.ok) {
-        const json = await response.json();
-        if (json.code === '00000' && json.data && json.data.length > 0) {
-          const t = json.data[0];
-          return {
-            symbol,
-            price: parseFloat(t.lastPr),
-            volume24h: parseFloat(t.baseVolume ?? t.volume24h ?? '0'),
-            high24h: parseFloat(t.high24h ?? t.lastPr),
-            low24h: parseFloat(t.low24h ?? t.lastPr),
-            timestamp: Date.now(),
-          };
-        }
+      const provider = MarketDataFactory.getProvider();
+      const unified = await provider.getTicker(symbol);
+      if (unified && unified.price > 0) {
+        return {
+          symbol,
+          price: unified.price,
+          volume24h: unified.volume24h,
+          high24h: unified.high24h,
+          low24h: unified.low24h,
+          timestamp: unified.metadata.timestamp,
+        };
       }
-    } catch (bitgetErr: any) {
-      console.warn(`[EngineScheduler] Fallback Bitget falló (${bitgetErr.message}). Probando Kraken...`);
-    }
-
-    // 3. Fallback: Kraken Futures Ticker público
-    try {
-      const krakenRes = await fetch('https://futures.kraken.com/derivatives/api/v3/tickers');
-      if (krakenRes.ok) {
-        const json = await krakenRes.json();
-        if (json.tickers && Array.isArray(json.tickers)) {
-          const t = json.tickers.find((item: any) => item.symbol === 'PF_XBTUSD');
-          if (t) {
-            const price = parseFloat(t.last || t.markPrice || '0');
-            if (price > 0) {
-              return {
-                symbol,
-                price,
-                volume24h: parseFloat(t.vol24h || t.volume || '0'),
-                high24h: parseFloat(t.high24h || t.last || '0'),
-                low24h: parseFloat(t.low24h || t.last || '0'),
-                timestamp: Date.now(),
-              };
-            }
-          }
-        }
-      }
-    } catch (krakenErr: any) {
-      console.warn(`[EngineScheduler] Fallback Kraken falló: ${krakenErr.message}`);
+    } catch (providerErr: any) {
+      console.error(`[EngineScheduler] Proveedor unificado getTicker falló (${providerErr.message}).`);
     }
 
     throw new Error(`[FAIL CLOSED] Imposible obtener cotización de mercado en vivo para ${symbol} en ningún feed.`);
@@ -349,30 +317,38 @@ export class EngineScheduler {
     try {
       const marketTick = await this.fetchMarketSnapshot(this.symbol);
 
-      // 0. Monitor de Stop Loss y Take Profit para posición activa existente
+      // 0. Monitor Unificado de Protección de Posición (Fuente única de verdad: ATR de RiskManager)
       try {
         const currentPos = await this.broker.getPosition(this.symbol);
         if (currentPos && Math.abs(currentPos.size) > 0.00001) {
-          const side = currentPos.holdSide ? currentPos.holdSide.toLowerCase() : (currentPos.size > 0 ? 'long' : 'short');
-          const entryPrice = currentPos.entryPrice;
-          const currentPrice = marketTick.price;
-          const pnlPct = side === 'long'
-            ? ((currentPrice - entryPrice) / entryPrice) * 100 * 10
-            : ((entryPrice - currentPrice) / entryPrice) * 100 * 10;
+          const protectionManager = PositionProtectionManager.getInstance();
 
-          // Take Profit (+2.5% apalancado) o Stop Loss (-1.8% apalancado)
-          if (pnlPct >= 2.5) {
-            console.log(`[EngineScheduler] [TAKE PROFIT ALCANZADO] PnL: +${pnlPct.toFixed(2)}%. Cerrando posición...`);
+          // Validar el estado de protección oficial
+          const protection = await protectionManager.validatePositionProtection(this.symbol, this.broker);
+
+          // Verificar si el precio de mercado ha alcanzado el Stop Loss o Take Profit oficial de ATR
+          const triggerCheck = protectionManager.checkTrigger(this.symbol, marketTick.price);
+
+          if (triggerCheck.triggered && triggerCheck.reason) {
+            const isTP = triggerCheck.reason === 'TAKE_PROFIT';
+            const logType = isTP ? 'INFO' : 'WARN';
+            const prefix = isTP ? '[TAKE PROFIT OFICIAL ATR ALCANZADO]' : '[STOP LOSS OFICIAL ATR ALCANZADO]';
+
+            console.log(
+              `[EngineScheduler] ${prefix} Nivel objetivo: $${triggerCheck.targetPrice} | Precio mercado: $${triggerCheck.executedPrice}. Ejecutando cierre ordenado...`
+            );
+
             await this.broker.closePosition(this.symbol);
-            await this.logCycle('INFO', `[TAKE PROFIT EJECUTADO] Posición cerrada con beneficio de +${pnlPct.toFixed(2)}% ($${(currentPos.unrealizedPnl || 0).toFixed(2)} USD).`);
-          } else if (pnlPct <= -1.8) {
-            console.log(`[EngineScheduler] [STOP LOSS ALCANZADO] PnL: ${pnlPct.toFixed(2)}%. Cerrando posición de protección...`);
-            await this.broker.closePosition(this.symbol);
-            await this.logCycle('WARN', `[STOP LOSS EJECUTADO] Posición cerrada para preservar capital: ${pnlPct.toFixed(2)}% ($${(currentPos.unrealizedPnl || 0).toFixed(2)} USD).`);
+            await protectionManager.onPositionClosed(this.symbol, this.broker);
+
+            await this.logCycle(
+              logType,
+              `${prefix} Posición en ${this.symbol} cerrada a $${triggerCheck.executedPrice} USD (Nivel ATR: $${triggerCheck.targetPrice} USD).`
+            );
           }
         }
-      } catch (posCheckErr) {
-        // Silencioso
+      } catch (posCheckErr: any) {
+        console.warn(`[EngineScheduler] Aviso en monitor unificado de protección: ${posCheckErr.message || posCheckErr}`);
       }
 
       // 1. Ejecutar el pipeline real de agentes

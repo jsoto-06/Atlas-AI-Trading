@@ -149,6 +149,7 @@ export class OrderManager {
         await db.insert(orders).values({
           clientOid,
           symbol: managedOrder.symbol,
+          exchange: this.broker.exchangeId || 'kraken',
           side: managedOrder.side,
           orderType: managedOrder.orderType,
           size: managedOrder.size.toString(),
@@ -188,7 +189,9 @@ export class OrderManager {
     clientOid: string,
     status: OrderStatus,
     exchangeOrderId?: string,
-    errorDetails?: string
+    errorDetails?: string,
+    fillPrice?: number,
+    fee?: number
   ): Promise<void> {
     const updatePayload: any = {
       status,
@@ -196,6 +199,8 @@ export class OrderManager {
     };
     if (exchangeOrderId) updatePayload.exchangeOrderId = exchangeOrderId;
     if (errorDetails) updatePayload.errorDetails = errorDetails;
+    if (fillPrice !== undefined) updatePayload.fillPrice = fillPrice.toString();
+    if (fee !== undefined) updatePayload.fee = fee.toString();
 
     try {
       await db.update(orders)
@@ -290,7 +295,14 @@ export class OrderManager {
       const result = await this.broker.executeOrder(requestWithClientOid);
 
       if (result.exitoso) {
-        await this.updateOrderStatus(order.clientOid, 'FILLED', result.orderId);
+        await this.updateOrderStatus(
+          order.clientOid,
+          'FILLED',
+          result.orderId,
+          undefined,
+          result.precioEjecutado,
+          result.comisionUSD
+        );
         order.executionResult = result;
         return result;
       } else {

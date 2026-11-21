@@ -141,6 +141,8 @@ export default function App() {
     pnlPercentage: number;
     stopLoss: number;
     takeProfit: number;
+    protectionStatus?: 'PROTECTED' | 'PARTIALLY_PROTECTED' | 'UNPROTECTED' | 'UNKNOWN' | string;
+    protectionMethod?: string;
   } | null>(null);
 
   // Orders History from Postgres DB
@@ -403,8 +405,10 @@ export default function App() {
               leverage: lev,
               pnl: calcPnl,
               pnlPercentage: calcPnlPct,
-              stopLoss: prev?.stopLoss || (p.side === 'LONG' ? p.entryPrice - offset : p.entryPrice + offset),
-              takeProfit: prev?.takeProfit || (p.side === 'LONG' ? p.entryPrice + offset * 2.2 : p.entryPrice - offset * 2.2)
+              stopLoss: p.stopLoss ?? prev?.stopLoss ?? (p.side === 'LONG' ? p.entryPrice - offset : p.entryPrice + offset),
+              takeProfit: p.takeProfit ?? prev?.takeProfit ?? (p.side === 'LONG' ? p.entryPrice + offset * 2.2 : p.entryPrice - offset * 2.2),
+              protectionStatus: p.protectionStatus || 'UNPROTECTED',
+              protectionMethod: p.protectionMethod || 'ATR_DYNAMIC'
             };
           });
         }
@@ -963,47 +967,8 @@ export default function App() {
     const calcPnl = Number((diff * activePosition.quantity * mult).toFixed(2));
     const calcPnlPct = Number(((diff / activePosition.entryPrice) * 100 * lev * mult).toFixed(2));
 
-    // Check Take Profit
-    const isTpReached =
-      activePosition.side === 'LONG'
-        ? price >= activePosition.takeProfit
-        : price <= activePosition.takeProfit;
-
-    if (isTpReached) {
-      addLog(
-        'INFO',
-        'Execution',
-        `🎉 ¡TAKE PROFIT ALCANZADO! Posición ${activePosition.side} (${activePosition.symbol}) cerrada con beneficio de +$${Math.abs(calcPnl).toFixed(2)} USD.`
-      );
-      setBalances(prev => ({
-        ...prev,
-        demo: prev.demo !== null ? Number((prev.demo + calcPnl).toFixed(2)) : prev.demo
-      }));
-      setActivePosition(null);
-      return;
-    }
-
-    // Check Stop Loss
-    const isSlReached =
-      activePosition.side === 'LONG'
-        ? price <= activePosition.stopLoss
-        : price >= activePosition.stopLoss;
-
-    if (isSlReached) {
-      addLog(
-        'WARN',
-        'Execution',
-        `🛑 STOP LOSS EJECUTADO: Posición ${activePosition.side} (${activePosition.symbol}) cerrada para limitar riesgo con -$${Math.abs(calcPnl).toFixed(2)} USD.`
-      );
-      setBalances(prev => ({
-        ...prev,
-        demo: prev.demo !== null ? Number((prev.demo + calcPnl).toFixed(2)) : prev.demo
-      }));
-      setActivePosition(null);
-      return;
-    }
-
-    // Update PnL
+    // Actualización de PnL visual en tiempo real.
+    // Los cierres y ejecuciones de SL/TP son gestionados autoritativamente por el backend y los brokers.
     setActivePosition(prev => {
       if (!prev) return null;
       if (prev.currentPrice === price && prev.pnl === calcPnl && prev.pnlPercentage === calcPnlPct) {
@@ -1930,11 +1895,24 @@ export default function App() {
               POSICIÓN ACTIVA
             </span>
             {activePosition && (
-              <span className={`text-[9px] font-mono font-bold px-1.5 py-0.5 rounded ${
-                activePosition.side === 'LONG' ? 'bg-emerald-500/20 text-emerald-400' : 'bg-rose-500/20 text-rose-400'
-              }`}>
-                {activePosition.side} {activePosition.leverage}x
-              </span>
+              <div className="flex items-center gap-1">
+                <span className={`text-[9px] font-mono font-bold px-1.5 py-0.5 rounded ${
+                  activePosition.side === 'LONG' ? 'bg-emerald-500/20 text-emerald-400' : 'bg-rose-500/20 text-rose-400'
+                }`}>
+                  {activePosition.side} {activePosition.leverage}x
+                </span>
+                {activePosition.protectionStatus && (
+                  <span className={`text-[8px] font-mono font-bold px-1.5 py-0.5 rounded ${
+                    activePosition.protectionStatus === 'PROTECTED'
+                      ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30'
+                      : activePosition.protectionStatus === 'PARTIALLY_PROTECTED'
+                        ? 'bg-amber-500/20 text-amber-400 border border-amber-500/30'
+                        : 'bg-rose-500/20 text-rose-400 border border-rose-500/30'
+                  }`}>
+                    {activePosition.protectionStatus}
+                  </span>
+                )}
+              </div>
             )}
           </div>
           {activePosition ? (
@@ -2315,8 +2293,19 @@ export default function App() {
                       </div>
 
                       <div className="flex items-center justify-between pt-2">
-                        <div className="text-xs font-mono text-slate-400">
+                        <div className="text-xs font-mono text-slate-400 flex items-center gap-2">
                           <span>SL: ${activePosition.stopLoss}</span> • <span>TP: ${activePosition.takeProfit}</span>
+                          {activePosition.protectionStatus && (
+                            <span className={`text-[9px] font-mono font-bold px-1.5 py-0.5 rounded ${
+                              activePosition.protectionStatus === 'PROTECTED'
+                                ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30'
+                                : activePosition.protectionStatus === 'PARTIALLY_PROTECTED'
+                                  ? 'bg-amber-500/20 text-amber-400 border border-amber-500/30'
+                                  : 'bg-rose-500/20 text-rose-400 border border-rose-500/30'
+                            }`}>
+                              {activePosition.protectionStatus}
+                            </span>
+                          )}
                         </div>
                         <button
                           onClick={handleClosePosition}

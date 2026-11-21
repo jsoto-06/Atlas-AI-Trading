@@ -100,6 +100,7 @@ export interface TechnicalAnalystOutput {
   scoreConsolidado: number; // -100 a +100
   confianza: number; // 0.0 a 1.0
   justificacionConsolidada: string;
+  metadata?: import('../../providers/types.ts').MarketDataMetadata;
 }
 
 export interface Candle {
