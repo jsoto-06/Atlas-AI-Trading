@@ -1,13 +1,13 @@
 <div align="center">
 
-# ⚡ ATLAS AI TRADING v2.2 PRO
+# ⚡ ATLAS AI TRADING v2.3 PRO
 ### *INSTITUTIONAL-GRADE ADAPTIVE MULTI-AGENT TRADING TERMINAL & SCHEDULER*
 **Multi-Broker: Hyperliquid L1 DEX • Kraken Futures • Bitget Futures**
 
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.8+-3178C6?style=for-the-badge&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![Vite](https://img.shields.io/badge/Vite-6.0+-646CFF?style=for-the-badge&logo=vite&logoColor=white)](https://vitejs.dev/)
 [![React](https://img.shields.io/badge/React-19.0+-61DAFB?style=for-the-badge&logo=react&logoColor=black)](https://reactjs.org/)
-[![Vitest](https://img.shields.io/badge/Vitest-3.0+_(87/87_PASSED)-6E9F18?style=for-the-badge&logo=vitest&logoColor=white)](https://vitest.dev/)
+[![Vitest](https://img.shields.io/badge/Vitest-3.2+_(131/131_PASSED)-6E9F18?style=for-the-badge&logo=vitest&logoColor=white)](https://vitest.dev/)
 [![Hyperliquid](https://img.shields.io/badge/Hyperliquid-L1_DEX_Web3-00FFA3?style=for-the-badge&logo=ethereum&logoColor=black)](https://hyperliquid.xyz/)
 [![Kraken Futures](https://img.shields.io/badge/Kraken-Futures_API_v3-5844ED?style=for-the-badge&logo=kraken&logoColor=white)](https://futures.kraken.com/)
 [![Bitget](https://img.shields.io/badge/Bitget-Futures_V2-00F2FE?style=for-the-badge&logo=crypto&logoColor=black)](https://www.bitget.com/)
@@ -40,7 +40,8 @@
   - [5. Firewall Cuantitativo de Riesgo y Criterio Quarter-Kelly](#5-firewall-cuantitativo-de-riesgo-y-criterio-quarter-kelly)
   - [6. Modos Operativos: ⚡ 15m Intradía vs 🌊 1h Swing](#6-modos-operativos-intradía-vs-swing)
   - [7. Manual Detallado de Usuario y Operador](#7-manual-detallado-de-usuario-y-operador)
-- [🧪 Automated Testing & Audit Proofs (87/87 Tests Passed)](#-automated-testing--audit-proofs)
+- [📊 Audit & Performance Reports](#-audit--performance-reports--informes-de-auditoría-y-seguimiento)
+- [🧪 Automated Testing & Audit Proofs (131/131 Tests Passed)](#-automated-testing--audit-proofs)
 
 ---
 
@@ -181,16 +182,32 @@ The system enforces a **Fail-Closed deterministic firewall** in `RiskManagerAgen
 
 ---
 
-## 6. Operational Modes: Intraday vs Swing
+## 6. Operational Modes & Recent Upgrades (v2.3 PRO)
+
+### Core Execution, Symmetry & Micro-Account Upgrades
+- **Symmetric 24/7 BTC Intraday Calibration (`15m`):**
+  - `SupervisorAgent` weights prioritize BTC price action & real-time order flow (`TechnicalAnalyst: 36%`, `OrderFlow: 30%`, `Divergence: 18%`, `Correlation: 6%`, `Liquidation: 6%`, `Sentiment: 4%`, `OnChain: 0%` informational only in 15m to eliminate constant bullish bias).
+  - `CorrelationAgent` computes directional confluence (`Pearson r × benchmark momentum`) and uses live `15m` `ETH-USD` 24/7 intraday candles during intraday sessions instead of relying solely on closed daily US equity candles.
+  - `DivergenceAgent` evaluates both bullish valleys and bearish peaks symmetrically, prioritizing the most recent confirmed pivot.
+  - `TechnicalAnalystAgent` adapts `RSI` interpretation by trend regime (`ADX >= 25` avoids counter-trend fading during strong breakouts/selloffs).
+  - **24/7 BTC Execution:** Removed UTC night-session restrictions so `BTC/USDT` runs uniformly 24 hours a day.
+- **Kraken Futures Live Micro-Account Execution (`PF_XBTUSD`, $20 USD Tier):**
+  - Automatic USD notional to `0.0001 BTC` step conversion (`formatKrakenRealOrderSize`) and `$1 USD` whole-dollar tick snapping (`formatKrakenRealPrice`).
+  - `OrderRouter` enforces **Limit Post-Only (`Maker`)** entries with L2 top-3 book depth validation (`>= 10x` order notional), fail-closed `postWouldExecute` handling, and backend ticker proxy (`/api/v1/telemetry/ticker`) to prevent browser CORS fallback drift.
+  - Plural `/orders/status` (`orders[]`) parsing + `/fills` fallback verification to prevent false Post-Only timeouts on instant Maker fills.
+- **Cohort Risk Management, Cooldown, Anti-Flip & Ladder P0–P3:**
+  - `ExperimentCohortManager`: Isolated tracking per cohort (`PHASE_1_BASELINE`, `PHASE_2_COOLDOWN_15M`, `LIVE_KRAKEN_20USD`) with `INITIAL_BOOTSTRAP` (`0.50%` risk per trade, `5%` daily loss limit, `12%` Bootstrap drawdown, `10` consecutive losses circuit breaker, and explicit 20-trade Kelly transition gate).
+  - `CooldownManager`: Mandatory 15-minute (900s) cooldown persisted in PostgreSQL after any full position closure.
+  - `FlipGuard`: Prevents premature trend reversals (`15m` minimum hold + 2 consecutive `15m` candle closes with opposite score `>= 35`).
+  - `PositionProtectionManager` & `EngineScheduler`: Dynamic ATR SL (`2×ATR`) & TP (`4.5×ATR`), early micro-account Breakeven (`+0.8R` + fees), Chandelier trailing (`1.5×ATR` at `+2R`), Maker-first `TIME_STOP_90M` exits, and automatic external SL/TP closure reconciliation.
 
 | Feature | ⚡ 15m Intraday Mode | 🌊 1h Swing Mode |
 | :--- | :--- | :--- |
-| **Primary Timeframe** | 15-Minute Candles | 1-Hour Candles |
+| **Primary Timeframe** | 15-Minute Candles (24/7 BTC-centric) | 1-Hour Candles |
 | **Scheduler Cycle Rate** | Evaluates every 60 seconds | Evaluates every 60 seconds |
-| **Target Holding Time** | 30 minutes to 4 hours | 8 hours to 3 days |
-| **Stop Loss (ATR)** | 1.2x - 1.5x ATR (Tight protection) | 2.0x - 2.8x ATR (Wide breathing room) |
-| **Target Profit Ratio** | 1:1.8 to 1:2.2 Risk/Reward | 1:2.5 to 1:3.5 Risk/Reward |
-| **Best Used For** | Fast scalping, volatile sessions | Structural trends, macro correlation |
+| **Target Holding Time** | 30 minutes to 90 min Time-Stop / 4h | 8 hours to 3 days |
+| **Stop Loss / Take Profit** | `2.0 × ATR` SL / `4.5 × ATR` TP (`1:2.25` R:R) | `2.0–2.8 × ATR` SL / `1:2.5–3.5` R:R |
+| **Micro-Account Protection** | Breakeven at `+0.8R`, Chandelier at `+2.0R` | Partial ladder + Chandelier Trailing |
 
 ---
 
@@ -304,19 +321,29 @@ El bot opera bajo la regla de oro: **Fail-Closed → Proteger el capital ante cu
 
 ---
 
-## 6. Modos Operativos: Intradía vs Swing
+## 6. Modos Operativos y Novedades v2.3 PRO
 
-### ⚡ Modo Intradía (Velas de 15 Minutos)
-- **Objetivo:** Capturar movimientos rápidos del precio aprovechando ineficiencias de corto plazo en el libro de órdenes.
-- **Duración típica:** De 30 minutos a 4 horas.
-- **Protección Stop Loss:** Ceñida (1.2 a 1.5 veces el ATR de la vela de 15m).
-- **Target:** Ratio Beneficio/Riesgo de 1:1.8 a 1:2.2.
+### Mejoras Clave de Ejecución, Simetría y Micro-Cuenta Real
+- **Estrategia Intradía 15m 100% Simétrica (`LONG`/`SHORT`) y 24/7 en BTC:**
+  - `SupervisorAgent` prioriza el gráfico y flujo real del par (`TechnicalAnalyst: 36%`, `OrderFlow: 30%`, `Divergence: 18%`, `Correlation: 6%`, `Liquidation: 6%`, `Sentiment: 4%`, `OnChain: 0%` solo informativo para eliminar sesgo alcista fijo en 15m).
+  - `CorrelationAgent` calcula confluencia direccional (`Pearson × momentum`) priorizando velas `15m` de `ETH-USD` (24/7) en intradía frente a cierres diarios de índices bursátiles cerrados.
+  - `DivergenceAgent` escanea de forma imparcial divergencias alcistas y bajistas (seleccionando el pivote confirmado más reciente).
+  - `TechnicalAnalystAgent` adapta la lectura del `RSI` al régimen tendencial (`ADX >= 25`) para no operar contra rupturas o caídas fuertes.
+  - Eliminado el bloqueo horario nocturno `F7`: operativa continua **24 horas** sobre `BTC/USDT`.
+- **Ejecución Real en Kraken Futures (`PF_XBTUSD`, cuenta micro `$20 USD`):**
+  - Conversión exacta a tamaño base `BTC` (mínimo `0.0001 BTC`) y precios enteros (`tickSize = 1`).
+  - Entradas `Limit Post-Only` (`Maker`) con validación L2 top-3 (`>= 10x`), manejo fail-closed de `postWouldExecute`, lectura de respuesta plural `/orders/status` (`orders[]`) + fallback a `/fills`, y proxy `/api/v1/telemetry/ticker` para sincronizar el precio del panel con Kraken sin errores CORS.
+- **Control de Cohortes, Cooldown, Anti-Flip y Escalado P0–P3:**
+  - `ExperimentCohortManager` (`INITIAL_BOOTSTRAP` con `0.50%` de riesgo por operación, límite diario `5%`, drawdown `12%`, circuito de seguridad a `10` pérdidas seguidas y compuerta `Kelly` a los 20 trades).
+  - `CooldownManager` (15 min obligatorios tras cierre completo), `FlipGuard` (anti-giros prematuros), Breakeven adelantado en micro-cuenta (`+0.8R`), Chandelier Trailing (`1.5×ATR`), `TIME_STOP_90M` con cierre Maker prioritario y auto-reconciliación cuando el exchange cierra por SL o TP.
+
+### ⚡ Modo Intradía (Velas de 15 Minutos — 24/7)
+- **Objetivo:** Capturar impulsos intradía alcistas y bajistas aprovechando la estructura técnica de 15m/1h y el libro de órdenes de Kraken en tiempo real.
+- **Protección:** Stop Loss `2.0 × ATR` y Take Profit `4.5 × ATR` (`R:R = 1:2.25`), Breakeven a `+0.8R` en micro-cuentas y Time-Stop a los 90 min si no alcanza `+0.5R`.
 
 ### 🌊 Modo Swing (Velas de 1 Hora)
-- **Objetivo:** Montarse en tendencias macro sostenidas respaldadas por correlación positiva con índices bursátiles (NASDAQ/S&P) e inversa con el dólar (DXY).
-- **Duración típica:** De 8 horas a 3 días.
-- **Protección Stop Loss:** Holgada (2.0 a 2.8 veces el ATR de la vela de 1 hora) para resistir la volatilidad intradía.
-- **Target:** Ratio Beneficio/Riesgo de 1:2.5 a 1:3.5.
+- **Objetivo:** Montarse en tendencias macro sostenidas respaldadas por correlación con índices bursátiles (NASDAQ/S&P) e inversa con el dólar (DXY).
+- **Protección:** Stop Loss holgado (`2.0` a `2.8 × ATR`) y ratio `1:2.5` a `1:3.5`.
 
 ---
 
@@ -338,18 +365,45 @@ docker compose up -d
 
 ---
 
+## 📊 Audit & Performance Reports / Informes de Auditoría y Seguimiento
+
+Todos los informes forenses, cuantitativos y de seguimiento en Kraken Futures se encuentran archivados en [`docs/reports/`](docs/reports/):
+
+| Informe | Contenido |
+| :--- | :--- |
+| [`INFORME_CONSOLIDADO_PARA_CLAUDE.md`](docs/reports/INFORME_CONSOLIDADO_PARA_CLAUDE.md) | Resumen técnico consolidado de arquitectura, errores resueltos y estado del sistema. |
+| [`INFORME_SEGUIMIENTO_COOLDOWN_15M.md`](docs/reports/INFORME_SEGUIMIENTO_COOLDOWN_15M.md) | Evaluación operativa de Fase 2 tras implementar Cooldown 15m y FlipGuard. |
+| [`AUDITORIA_DRAWDOWN_BOOTSTRAP_FASE2.md`](docs/reports/AUDITORIA_DRAWDOWN_BOOTSTRAP_FASE2.md) | Auditoría contable de drawdown en `INITIAL_BOOTSTRAP` y reconciliación de equity. |
+| [`INFORME_SEGUIMIENTO_KRAKEN_24H.md`](docs/reports/INFORME_SEGUIMIENTO_KRAKEN_24H.md) | Seguimiento de operativa 24h en Kraken Futures y análisis de ejecuciones. |
+| [`AUDITORIA_FORENSE_FALLOS_ESTRATEGIA.md`](docs/reports/AUDITORIA_FORENSE_FALLOS_ESTRATEGIA.md) | Análisis forense de fallos de estrategia y causas raíz de pérdidas en Fase 1. |
+| [`AUDITORIA_CUANTITATIVA_KRAKEN.md`](docs/reports/AUDITORIA_CUANTITATIVA_KRAKEN.md) | Auditoría cuantitativa de comisiones, slippage y ratios R:B en Kraken. |
+| [`INFORME_FINAL_24H_KRAKEN.md`](docs/reports/INFORME_FINAL_24H_KRAKEN.md) | Reporte de cierre del primer ciclo completo de 24h en Kraken. |
+| [`INFORME_RENDIMIENTO_ATLAS_KRAKEN.md`](docs/reports/INFORME_RENDIMIENTO_ATLAS_KRAKEN.md) | Primer informe de rendimiento de Atlas acoplado a Kraken Futures. |
+| [`AUDITORIA_ATLAS_AI_TRADING.md`](AUDITORIA_ATLAS_AI_TRADING.md) | Auditoría inicial de arquitectura y seguridad del proyecto. |
+| [`ATLAS_AI_TRADING_FIX_REPORT.md`](ATLAS_AI_TRADING_FIX_REPORT.md) | Reporte de correcciones iniciales del motor. |
+
+---
+
 ## 🧪 Automated Testing & Audit Proofs
 
-ATLAS cuenta con una suite completa de pruebas unitarias, de integración, de concurrencia y de seguridad forense ejecutadas con **Vitest**:
+ATLAS cuenta con una suite completa de pruebas unitarias, de integración, de concurrencia, de ejecución real Kraken y de seguridad forense ejecutadas con **Vitest**:
 
 ```bash
 npm test
 ```
 
-### 📊 Cobertura Completa: 87/87 Pruebas Pasadas (19 Suites)
+### 📊 Cobertura Completa: 131/131 Pruebas Pasadas (27 Suites)
 
 | Archivo de Prueba | Categoría | Pruebas | Estado |
 | :--- | :--- | :---: | :---: |
+| `tests/execution/bootstrap-drawdown-accounting.test.ts` | **Bootstrap Drawdown & Equity Accounting** | 7 | ✅ PASSED |
+| `tests/execution/phase2-bootstrap-reconciliation.test.ts` | **Cohorts, Reconciliation & Kelly 20-Trade Gate** | 7 | ✅ PASSED |
+| `tests/execution/cooldown-15m.test.ts` | **15m Mandatory Cooldown & FlipGuard** | 7 | ✅ PASSED |
+| `tests/execution/p2-p3-execution-confluence.test.ts` | **Maker L2 Depth, Confluence Filters & Ladder P0-P3** | 5 | ✅ PASSED |
+| `tests/execution/kraken-real-micro-sizing.test.ts` | **Kraken Real Micro-Sizing ($20 Account) & Polling** | 8 | ✅ PASSED |
+| `tests/execution/intraday-symmetry.test.ts` | **15m Intraday BTC-Centric & LONG/SHORT Symmetry** | 2 | ✅ PASSED |
+| `tests/execution/correlation-agent.test.ts` | **Correlation Directional Benchmark Scoring** | 2 | ✅ PASSED |
+| `tests/frontend/position-metrics.test.ts` | **Frontend Position Notional & Unit Normalization** | 3 | ✅ PASSED |
 | `tests/market-data/unified-market-data.test.ts` | **Market Data Provider Architecture** | 4 | ✅ PASSED |
 | `tests/protection/unified-protection.test.ts` | **Position Protection & Dynamic ATR** | 4 | ✅ PASSED |
 | `tests/protection/reparacion2-3-risk-validation.test.ts` | **OCO Lifecycle, Mutex & Risk Validation** | 12 | ✅ PASSED |
@@ -361,7 +415,7 @@ npm test
 | `tests/orders/order-db-failure-blocks-execution.test.ts` | **Fail-Closed DB Disconnect Protection** | 2 | ✅ PASSED |
 | `tests/orders/order-router.test.ts` | **Broker Routing & Execution Dispatch** | 2 | ✅ PASSED |
 | `tests/orders/concurrency-signals.test.ts` | **Signal Queue Concurrency Lock** | 1 | ✅ PASSED |
-| `tests/positions/position-state-machine.test.ts` | **Position State Transitions** | 2 | ✅ PASSED |
+| `tests/positions/position-state-machine.test.ts` | **Position State Transitions** | 3 | ✅ PASSED |
 | `tests/security/risk-bypass.test.ts` | **Endpoint Security & Risk Bypass Blocking** | 2 | ✅ PASSED |
 | `tests/backtest/engine.test.ts` | **Quantitative Backtest Engine** | 8 | ✅ PASSED |
 | `tests/backtest/capital-blowup.test.ts` | **Capital Blowup Prevention** | 5 | ✅ PASSED |
@@ -369,7 +423,7 @@ npm test
 | `tests/backtest/math-consistency.test.ts` | **Mathematical Consistency & Invariants** | 9 | ✅ PASSED |
 | `tests/backtest/reproducibility.test.ts` | **Deterministic Reproducibility** | 9 | ✅ PASSED |
 | `tests/core/startup-reconciliation-flow.test.ts` | **Startup Reconciliation Flow** | 3 | ✅ PASSED |
-| **TOTAL** | **19 Test Files** | **87 Tests** | **✅ 100% PASSED** |
+| **TOTAL** | **27 Test Files** | **131 Tests** | **✅ 100% PASSED** |
 
 ### Principales Salvaguardas Verificadas en las Pruebas:
 1. **Desacoplamiento de Datos de Mercado:** El `MarketDataFactory` entrega datos nativos de cada exchange sin contaminación cruzada.

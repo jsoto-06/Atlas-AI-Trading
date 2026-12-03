@@ -4,7 +4,7 @@
  */
 
 import { OrderRequest, ExecutionResult } from '../types.ts';
-import { IExchangeBroker, ExchangeId, PositionInfo, TickerInfo, OrderQueryInfo } from './types.ts';
+import { IExchangeBroker, ExchangeId, PositionInfo, TickerInfo, OrderQueryInfo, BrokerAccountState } from './types.ts';
 
 /**
  * Clase abstracta inmutable y fuertemente tipada BaseBroker.
@@ -22,6 +22,22 @@ export abstract class BaseBroker implements IExchangeBroker {
   public abstract isConfigured(): boolean;
   public abstract executeOrder(request: OrderRequest): Promise<ExecutionResult>;
   public abstract getBalance(asset: string): Promise<number>;
+
+  public async getAccountState(asset: string = 'USDT'): Promise<BrokerAccountState> {
+    const available = await this.getBalance(asset);
+    return {
+      availableBalance: available,
+      lockedMargin: 0,
+      unrealizedPnl: 0,
+      totalEquity: available,
+      asset,
+    };
+  }
+
+  public async getEquity(asset: string = 'USDT'): Promise<number> {
+    const state = await this.getAccountState(asset);
+    return state.totalEquity;
+  }
   public abstract getPosition(symbol: string): Promise<PositionInfo | null>;
   public abstract closePosition(symbol: string): Promise<ExecutionResult>;
   public abstract getOrderByClientOid(symbol: string, clientOid: string): Promise<OrderQueryInfo | null>;

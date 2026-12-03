@@ -163,7 +163,8 @@ export class DivergenceAgent extends BaseAgent {
     let indexA = Math.floor(precios.length * 0.2);
     let indexB = precios.length - 1;
 
-    // 1. Escaneo de Divergencias Alcistas (Bullish) usando VALLES reales
+    // 1. Escaneo simétrico de Divergencias Alcistas (Valles) y Bajistas (Picos)
+    let bullishResult: { tipo: DivergenceType; indexA: number; indexB: number; comentario: string } | null = null;
     const valles = this.encontrarPivotes(precios, 'VALLE', 3);
     if (valles.length >= 2) {
       const valB = valles[valles.length - 1];
@@ -175,46 +176,61 @@ export class DivergenceAgent extends BaseAgent {
       const indB = valoresIndicador[valB];
 
       if (pB < pA && indB > indA) {
-        tipo = 'BULLISH_REGULAR';
-        confirmado = true;
-        indexA = valA;
-        indexB = valB;
-        comentario = `Divergencia Alcista REGULAR confirmada en ${indicador}: El precio marcó un mínimo local más bajo en la vela #${valB} (${pB.toFixed(2)}) comparado con la vela #${valA} (${pA.toFixed(2)}), pero el indicador dibujó un mínimo más alto (${indB.toFixed(2)} vs ${indA.toFixed(2)}), señalando pérdida de momentum vendedor.`;
+        bullishResult = {
+          tipo: 'BULLISH_REGULAR',
+          indexA: valA,
+          indexB: valB,
+          comentario: `Divergencia Alcista REGULAR confirmada en ${indicador}: El precio marcó un mínimo local más bajo en la vela #${valB} (${pB.toFixed(2)}) comparado con la vela #${valA} (${pA.toFixed(2)}), pero el indicador dibujó un mínimo más alto (${indB.toFixed(2)} vs ${indA.toFixed(2)}), señalando pérdida de momentum vendedor.`
+        };
       } else if (pB > pA && indB < indA) {
-        tipo = 'BULLISH_HIDDEN';
-        confirmado = true;
-        indexA = valA;
-        indexB = valB;
-        comentario = `Divergencia Alcista OCULTA confirmada en ${indicador}: El precio marcó un mínimo local más alto en la vela #${valB} (${pB.toFixed(2)}) comparado con la vela #${valA} (${pA.toFixed(2)}), pero el indicador creó un mínimo más bajo (${indB.toFixed(2)} vs ${indA.toFixed(2)}), sugiriendo continuación de tendencia alcista.`;
+        bullishResult = {
+          tipo: 'BULLISH_HIDDEN',
+          indexA: valA,
+          indexB: valB,
+          comentario: `Divergencia Alcista OCULTA confirmada en ${indicador}: El precio marcó un mínimo local más alto en la vela #${valB} (${pB.toFixed(2)}) comparado con la vela #${valA} (${pA.toFixed(2)}), pero el indicador creó un mínimo más bajo (${indB.toFixed(2)} vs ${indA.toFixed(2)}), sugiriendo continuación de tendencia alcista.`
+        };
       }
     }
 
-    // 2. Escaneo de Divergencias Bajistas (Bearish) usando PICOS reales
-    if (!confirmado) {
-      const picos = this.encontrarPivotes(precios, 'PICO', 3);
-      if (picos.length >= 2) {
-        const picB = picos[picos.length - 1];
-        const picA = picos[picos.length - 2];
+    let bearishResult: { tipo: DivergenceType; indexA: number; indexB: number; comentario: string } | null = null;
+    const picos = this.encontrarPivotes(precios, 'PICO', 3);
+    if (picos.length >= 2) {
+      const picB = picos[picos.length - 1];
+      const picA = picos[picos.length - 2];
 
-        const pA = precios[picA];
-        const pB = precios[picB];
-        const indA = valoresIndicador[picA];
-        const indB = valoresIndicador[picB];
+      const pA = precios[picA];
+      const pB = precios[picB];
+      const indA = valoresIndicador[picA];
+      const indB = valoresIndicador[picB];
 
-        if (pB > pA && indB < indA) {
-          tipo = 'BEARISH_REGULAR';
-          confirmado = true;
-          indexA = picA;
-          indexB = picB;
-          comentario = `Divergencia Bajista REGULAR confirmada en ${indicador}: El precio marcó un máximo local más alto en la vela #${picB} (${pB.toFixed(2)}) comparado con la vela #${picA} (${pA.toFixed(2)}), pero el indicador dibujó un pico descendente (${indB.toFixed(2)} vs ${indA.toFixed(2)}), señalando agotamiento de la demanda.`;
-        } else if (pB < pA && indB > indA) {
-          tipo = 'BEARISH_HIDDEN';
-          confirmado = true;
-          indexA = picA;
-          indexB = picB;
-          comentario = `Divergencia Bajista OCULTA confirmada en ${indicador}: El precio marcó un máximo local más bajo en la vela #${picB} (${pB.toFixed(2)}) comparado con la vela #${picA} (${pA.toFixed(2)}), pero el indicador creó un pico más alto (${indB.toFixed(2)} vs ${indA.toFixed(2)}), sugiriendo continuación de tendencia bajista.`;
-        }
+      if (pB > pA && indB < indA) {
+        bearishResult = {
+          tipo: 'BEARISH_REGULAR',
+          indexA: picA,
+          indexB: picB,
+          comentario: `Divergencia Bajista REGULAR confirmada en ${indicador}: El precio marcó un máximo local más alto en la vela #${picB} (${pB.toFixed(2)}) comparado con la vela #${picA} (${pA.toFixed(2)}), pero el indicador dibujó un pico descendente (${indB.toFixed(2)} vs ${indA.toFixed(2)}), señalando agotamiento de la demanda.`
+        };
+      } else if (pB < pA && indB > indA) {
+        bearishResult = {
+          tipo: 'BEARISH_HIDDEN',
+          indexA: picA,
+          indexB: picB,
+          comentario: `Divergencia Bajista OCULTA confirmada en ${indicador}: El precio marcó un máximo local más bajo en la vela #${picB} (${pB.toFixed(2)}) comparado con la vela #${picA} (${pA.toFixed(2)}), pero el indicador creó un pico más alto (${indB.toFixed(2)} vs ${indA.toFixed(2)}), sugiriendo continuación de tendencia bajista.`
+        };
       }
+    }
+
+    // Selección imparcial: si existen ambas, prevalece la confirmada en el pivote más reciente
+    const chosen = bullishResult && bearishResult
+      ? (bearishResult.indexB >= bullishResult.indexB ? bearishResult : bullishResult)
+      : (bullishResult || bearishResult);
+
+    if (chosen) {
+      tipo = chosen.tipo;
+      confirmado = true;
+      indexA = chosen.indexA;
+      indexB = chosen.indexB;
+      comentario = chosen.comentario;
     }
 
     return {

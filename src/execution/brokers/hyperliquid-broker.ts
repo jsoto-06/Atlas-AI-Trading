@@ -9,16 +9,22 @@ import { SymbolConverter, formatPrice, formatSize } from '@nktkas/hyperliquid/ut
 import { privateKeyToAccount } from 'viem/accounts';
 import { BaseBroker } from './base-broker.ts';
 import { OrderRequest, ExecutionResult } from '../types.ts';
-import { ExchangeId, PositionInfo, TickerInfo, OrderQueryInfo } from './types.ts';
+import { ExchangeId, PositionInfo, TickerInfo, OrderQueryInfo, BrokerAccountState } from './types.ts';
 import { db } from '../../db/index.ts';
-import { trades } from '../../db/schema.ts';
+import { trades, positions } from '../../db/schema.ts';
+import { and, eq } from 'drizzle-orm';
+import { PaperAccountLedger } from '../paper-account-ledger.ts';
+import { ExperimentCohortManager } from '../../core/experiment-cohort-manager.ts';
 
 interface SimulatedPosition {
+  id?: number;
   symbol: string;
   size: number;
   entryPrice: number;
   side: 'long' | 'short';
   timestamp: number;
+  margin?: number;
+  cohortId?: string;
 }
 
 /**
@@ -45,6 +51,48 @@ export class HyperliquidBroker extends BaseBroker {
   private simBalance: number = 0;
   private simPositions: Map<string, SimulatedPosition> = new Map();
   private simOrders: Map<string, any> = new Map();
+  private hydrated: boolean = false;
+
+  /**
+   * Hidrata balance y posiciones simuladas de Hyperliquid desde PostgreSQL tras un reinicio.
+   */
+  public async hydrateFromDb(): Promise<number> {
+    if (this.isReal()) {
+      this.hydrated = true;
+      return 0;
+    }
+    try {
+      const openPositions = await db
+        .select()
+        .from(positions)
+        .where(and(eq(positions.exchange, 'hyperliquid'), eq(positions.status, 'OPEN')));
+
+      for (const p of openPositions) {
+        const coin = this.normalizeCoin(p.symbol);
+        this.simPositions.set(coin, {
+          id: p.id,
+          symbol: coin,
+          size: parseFloat(p.quantity),
+          entryPrice: parseFloat(p.entryPrice),
+          side: p.side.toLowerCase() === 'short' ? 'short' : 'long',
+          timestamp: p.openedAt.getTime(),
+          margin: parseFloat(p.margin),
+          cohortId: p.cohortId || undefined,
+        });
+      }
+
+      const accountState = await PaperAccountLedger.getOrReconstructBalance('hyperliquid', 'demo', 'USDC');
+      if (accountState.source !== 'default_unpersisted') {
+        this.simBalance = accountState.availableBalanceUsd;
+      }
+
+      this.hydrated = true;
+      return openPositions.length;
+    } catch {
+      this.hydrated = true;
+      return 0;
+    }
+  }
 
   constructor() {
     super();
@@ -324,6 +372,9 @@ export class HyperliquidBroker extends BaseBroker {
     coin: string,
     side: 'BUY' | 'SELL'
   ): Promise<ExecutionResult> {
+    if (!this.hydrated) {
+      await this.hydrateFromDb();
+    }
     const currentPrice = await this.getMarketPrice(request.simbolo);
     const rawTargetSize = request.tamano ?? (request as any).cantidad ?? 0;
     // Si el tamaño viene expresado en nocional USD (ej. > 5 en BTC), convertirlo a cantidad nominal de la criptomoneda
@@ -334,18 +385,23 @@ export class HyperliquidBroker extends BaseBroker {
     const execPrice = request.tipo === 'LIMIT' && limitPrice ? limitPrice : currentPrice;
     const clientOid = request.clientOid || `sim_${Date.now()}_${Math.random().toString(36).substring(7)}`;
     const orderId = `hl_sim_${Date.now()}`;
+    const leverageToUse = request.leverage || 10;
+    const initialBalance = Number(process.env.PAPER_TRADING_BALANCE || 1000);
+    const activeCohortId = ExperimentCohortManager.getActiveCohortId();
 
     // Actualizar posición simulada
     const existing = this.simPositions.get(coin);
     if (existing) {
       if ((existing.side === 'long' && side === 'SELL') || (existing.side === 'short' && side === 'BUY')) {
         const closedSize = Math.min(existing.size, targetSize);
-        const realizedPnl = existing.side === 'long'
+        const closedNominal = Number((closedSize * execPrice).toFixed(4));
+        const feeUsd = Number((closedNominal * 0.0007).toFixed(4)); // 0.035% * 2
+        const grossPnl = existing.side === 'long'
           ? (execPrice - existing.entryPrice) * closedSize
           : (existing.entryPrice - execPrice) * closedSize;
-
-        if (!this.simBalance || this.simBalance <= 0) this.simBalance = 1000;
-        this.simBalance = Number((this.simBalance + realizedPnl).toFixed(2));
+        const realizedPnl = Number((grossPnl - feeUsd).toFixed(4));
+        const closedMargin = existing.margin ?? (closedNominal / leverageToUse);
+        const cohortId = existing.cohortId || activeCohortId;
 
         const netSize = existing.size - targetSize;
         if (netSize <= 0.00001) {
@@ -354,42 +410,125 @@ export class HyperliquidBroker extends BaseBroker {
           existing.size = netSize;
         }
 
-        // Persistir trade cerrado en DB para historial forense y cálculo de métricas
+        // Persistir trade cerrado + ledger + cohorte transaccionalmente en DB
+        let ledgerResult: Awaited<ReturnType<typeof PaperAccountLedger.applyTradeCloseTx>> = null;
         try {
-          db.insert(trades).values({
-            userId: 1,
-            symbol: request.simbolo,
-            exchange: 'hyperliquid',
-            side: existing.side === 'long' ? 'LONG' : 'SHORT',
-            positionType: 'futures',
-            leverage: request.leverage || 10,
-            entryPrice: existing.entryPrice.toString(),
-            exitPrice: execPrice.toString(),
-            quantity: closedSize.toString(),
-            status: 'CLOSED',
-            pnl: realizedPnl.toFixed(4),
-            pnlPercentage: (existing.entryPrice > 0 ? (realizedPnl / (existing.entryPrice * closedSize)) * 100 * (request.leverage || 10) : 0).toFixed(2),
-            entryTime: new Date(existing.timestamp),
-            exitTime: new Date()
-          }).then(() => {
-            console.log(`[HyperliquidBroker] Trade cerrado guardado en PostgreSQL. PnL realizado: $${realizedPnl.toFixed(2)} USD. Saldo actualizado: $${this.simBalance} USD.`);
-          }).catch(err => {
-            console.warn(`[HyperliquidBroker] Aviso al guardar trade en DB: ${err.message || err}`);
+          await db.transaction(async (tx) => {
+            await tx.insert(trades).values({
+              userId: 1,
+              symbol: request.simbolo,
+              exchange: 'hyperliquid',
+              side: existing.side === 'long' ? 'LONG' : 'SHORT',
+              positionType: 'futures',
+              leverage: leverageToUse,
+              entryPrice: existing.entryPrice.toString(),
+              exitPrice: execPrice.toString(),
+              quantity: closedSize.toString(),
+              nominal: closedNominal.toString(),
+              margin: closedMargin.toString(),
+              status: 'CLOSED',
+              grossPnl: grossPnl.toFixed(4),
+              fee: feeUsd.toFixed(4),
+              netPnl: realizedPnl.toFixed(4),
+              pnl: realizedPnl.toFixed(4),
+              pnlPercentage: (existing.entryPrice > 0 ? (realizedPnl / (existing.entryPrice * closedSize)) * 100 * leverageToUse : 0).toFixed(2),
+              closeReason: netSize <= 0.00001 ? 'NORMAL_CLOSE' : 'PARTIAL_CLOSE',
+              cohortId,
+              entryTime: new Date(existing.timestamp),
+              exitTime: new Date()
+            });
+
+            if (existing.id && netSize <= 0.00001) {
+              await tx.update(positions).set({
+                status: 'CLOSED',
+                exitPrice: execPrice.toString(),
+                realizedPnl: realizedPnl.toFixed(4),
+                closeReason: 'NORMAL_CLOSE',
+                closedAt: new Date(),
+                updatedAt: new Date(),
+              }).where(eq(positions.id, existing.id));
+            }
+
+            ledgerResult = await PaperAccountLedger.applyTradeCloseTx(tx, {
+              exchange: 'hyperliquid',
+              mode: 'demo',
+              asset: 'USDC',
+              netPnlDeltaUsd: realizedPnl,
+              releasedMarginUsd: closedMargin,
+              activeCohortId: cohortId,
+            });
+
+            await ExperimentCohortManager.recordTradeCloseTx(tx, {
+              cohortId,
+              netPnlUsd: realizedPnl,
+              nominalUsd: closedNominal,
+              feeUsd,
+            });
           });
-        } catch {
-          // Silencioso
+        } catch (err: any) {
+          console.warn(`[HyperliquidBroker] Aviso al guardar cierre en DB: ${err.message || err}`);
+        }
+
+        if (ledgerResult) {
+          this.simBalance = ledgerResult.availableBalanceUsd;
+        } else {
+          if (!this.simBalance || this.simBalance <= 0) this.simBalance = initialBalance;
+          this.simBalance = Number((this.simBalance + realizedPnl + closedMargin).toFixed(4));
         }
       } else {
         existing.size += targetSize;
       }
     } else {
+      const margin = Number(((targetSize * execPrice) / leverageToUse).toFixed(4));
       this.simPositions.set(coin, {
         symbol: coin,
         size: targetSize,
         entryPrice: execPrice,
         side: side === 'BUY' ? 'long' : 'short',
-        timestamp: Date.now()
+        timestamp: Date.now(),
+        margin,
+        cohortId: activeCohortId,
       });
+
+      try {
+        let openLedger: Awaited<ReturnType<typeof PaperAccountLedger.applyPositionOpenTx>> = null;
+        await db.transaction(async (tx) => {
+          const [posRow] = await tx.insert(positions).values({
+            userId: 1,
+            symbol: request.simbolo,
+            exchange: 'hyperliquid',
+            side: side === 'BUY' ? 'LONG' : 'SHORT',
+            status: 'OPEN',
+            contracts: targetSize.toString(),
+            quantity: targetSize.toString(),
+            nominal: (targetSize * execPrice).toFixed(4),
+            margin: margin.toFixed(4),
+            leverage: leverageToUse,
+            entryPrice: execPrice.toString(),
+            clientOid,
+            cohortId: activeCohortId,
+            openedAt: new Date(),
+          }).returning();
+          const memPos = this.simPositions.get(coin);
+          if (memPos && posRow?.id) memPos.id = posRow.id;
+
+          openLedger = await PaperAccountLedger.applyPositionOpenTx(tx, {
+            exchange: 'hyperliquid',
+            mode: 'demo',
+            asset: 'USDC',
+            marginDeltaUsd: margin,
+            activeCohortId,
+          });
+        });
+        if (openLedger) {
+          this.simBalance = (openLedger as any).availableBalanceUsd;
+        } else {
+          if (!this.simBalance || this.simBalance <= 0) this.simBalance = initialBalance;
+          this.simBalance = Number(Math.max(0, this.simBalance - margin).toFixed(4));
+        }
+      } catch {
+        // Fallback silencioso en entorno sin Postgres
+      }
     }
 
     return {
@@ -409,8 +548,12 @@ export class HyperliquidBroker extends BaseBroker {
    * Consulta el saldo disponible (withdrawable USDC) en Hyperliquid.
    */
   public async getBalance(_asset: string = 'USDC'): Promise<number> {
+    const initialBalance = Number(process.env.PAPER_TRADING_BALANCE || 1000);
     if (!this.isConfigured() || !this.walletAddress || !this.infoClient) {
-      return this.simBalance > 0 ? this.simBalance : 1000;
+      if (!this.hydrated) {
+        await this.hydrateFromDb();
+      }
+      return this.simBalance > 0 ? this.simBalance : initialBalance;
     }
 
     try {
@@ -433,17 +576,121 @@ export class HyperliquidBroker extends BaseBroker {
       }
 
       // Si estamos en Testnet y la wallet tiene 0 USDC on-chain (faucet bloqueado sin Mainnet),
-      // activamos saldo virtual de Paper Trading de 1.000$ para permitir pruebas continuas sin bloqueo.
+      // reconstruir saldo virtual persistido desde PostgreSQL (sin resetear a 1000 si ya existe historial).
       if (!this.isReal()) {
-        console.log(`[HyperliquidBroker] Testnet: Wallet sin balance on-chain en Hyperliquid. Activando saldo de simulación DEX: $1,000 USD.`);
-        return this.simBalance > 0 ? this.simBalance : 1000;
+        if (!this.hydrated) {
+          await this.hydrateFromDb();
+        }
+        const bal = this.simBalance > 0 ? this.simBalance : initialBalance;
+        console.log(`[HyperliquidBroker] Testnet: Wallet sin balance on-chain en Hyperliquid. Usando balance de simulación DEX: $${bal.toFixed(4)} USD.`);
+        return bal;
       }
 
       return 0;
     } catch (err: any) {
       console.warn(`[HyperliquidBroker] Aviso al consultar balance: ${err.message}. Retornando fallback.`);
-      return !this.isReal() ? 1000 : 0;
+      if (!this.isReal()) {
+        if (!this.hydrated) {
+          await this.hydrateFromDb();
+        }
+        return this.simBalance > 0 ? this.simBalance : initialBalance;
+      }
+      return 0;
     }
+  }
+
+  /**
+   * Consulta el estado contable completo (balance disponible, margen bloqueado, PnL flotante y equity total).
+   * Regla contable: equity = availableBalance + lockedMargin + unrealizedPnl.
+   */
+  public override async getAccountState(asset: string = 'USDC'): Promise<BrokerAccountState> {
+    if (!this.isConfigured() || !this.walletAddress || !this.infoClient || !this.isReal()) {
+      if (!this.hydrated) {
+        await this.hydrateFromDb();
+      }
+      let availableBalance = this.simBalance;
+      let lockedMargin = 0;
+      let unrealizedPnl = 0;
+
+      for (const pos of this.simPositions.values()) {
+        if (pos && pos.size > 0) {
+          if (pos.margin && Number.isFinite(pos.margin)) {
+            lockedMargin += pos.margin;
+          }
+          let currentPrice = pos.entryPrice;
+          try {
+            currentPrice = await this.getMarketPrice(pos.symbol);
+          } catch {
+            currentPrice = pos.entryPrice;
+          }
+          const pnl = pos.side === 'long'
+            ? (currentPrice - pos.entryPrice) * pos.size
+            : (pos.entryPrice - currentPrice) * pos.size;
+          if (Number.isFinite(pnl)) {
+            unrealizedPnl += pnl;
+          }
+        }
+      }
+
+      if (!availableBalance || availableBalance <= 0) {
+        try {
+          const ledgerState = await PaperAccountLedger.getOrReconstructBalance('hyperliquid', 'demo', asset);
+          if (ledgerState.source !== 'default_unpersisted') {
+            availableBalance = ledgerState.availableBalanceUsd;
+            if (lockedMargin === 0) lockedMargin = ledgerState.lockedMarginUsd;
+          }
+        } catch {}
+      }
+
+      const initialBalance = Number(process.env.PAPER_TRADING_BALANCE || 1000);
+      if (!availableBalance || availableBalance <= 0) {
+        availableBalance = initialBalance;
+      }
+
+      availableBalance = Number(availableBalance.toFixed(4));
+      lockedMargin = Number(lockedMargin.toFixed(4));
+      unrealizedPnl = Number(unrealizedPnl.toFixed(4));
+      const totalEquity = Number((availableBalance + lockedMargin + unrealizedPnl).toFixed(4));
+
+      return {
+        availableBalance,
+        lockedMargin,
+        unrealizedPnl,
+        totalEquity,
+        asset,
+      };
+    }
+
+    // Modo REAL
+    try {
+      const state = await this.infoClient.clearinghouseState({ user: this.walletAddress });
+      const availableBalance = parseFloat(state?.withdrawable || '0');
+      const lockedMargin = parseFloat(state?.marginSummary?.totalMarginUsed || '0');
+      const totalEquity = parseFloat(state?.marginSummary?.accountValue || (availableBalance + lockedMargin).toString());
+      const unrealizedPnl = Number((totalEquity - (availableBalance + lockedMargin)).toFixed(4));
+
+      return {
+        availableBalance: Number(availableBalance.toFixed(4)),
+        lockedMargin: Number(lockedMargin.toFixed(4)),
+        unrealizedPnl,
+        totalEquity: Number(totalEquity.toFixed(4)),
+        asset,
+      };
+    } catch {
+      const available = await this.getBalance(asset);
+      return {
+        availableBalance: available,
+        lockedMargin: 0,
+        unrealizedPnl: 0,
+        totalEquity: available,
+        asset,
+      };
+    }
+  }
+
+  public override async getEquity(asset: string = 'USDC'): Promise<number> {
+    const state = await this.getAccountState(asset);
+    return state.totalEquity;
   }
 
   /**

@@ -21,5 +21,27 @@ export interface RiskManagerAnalystOutput {
   dataSource?: 'REAL_TIME_VERIFIED' | 'UNAVAILABLE';
   atr_value?: number;
   protection_method?: 'ATR_DYNAMIC' | 'FIXED_RISK_RATIO' | 'MANUAL';
+  sizing_mode?: 'INITIAL_BOOTSTRAP' | 'EMPIRICAL_QUARTER_KELLY' | 'KELLY_REVIEW_REQUIRED';
+  cohort_id?: string;
+  capital_integrity_ok?: boolean;
+  bootstrap_details?: {
+    risk_budget_usd: number;
+    effective_loss_rate: number;
+    expected_fee_usd: number;
+    expected_slippage_reserve_usd: number;
+    net_risk_reward_ratio: number;
+  };
+  partial_tp_1r?: number;
+  partial_tp_2r?: number;
+  breakeven_sl_price?: number;
+  session_multiplier?: number;
+  confluence_details?: {
+    f1_htf_ok: boolean;
+    f2_adx_ok: boolean;
+    f3_orderflow_ok: boolean;
+    f6_net_target_ok: boolean;
+    f7_session_multiplier: number;
+    reasons: string[];
+  };
   metadata?: import('../../providers/types.ts').MarketDataMetadata;
 }

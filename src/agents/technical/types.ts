@@ -40,6 +40,12 @@ export interface IndicadoresCuantitativos {
     bandaInferior: number;
     posicionPrecio: 'SOBRECOMPRA' | 'SOBREVENTA' | 'RANGO_MEDIO';
   };
+  htf?: {
+    timeframe: '1h';
+    ema20: number;
+    close: number;
+    tendencia: 'ALCISTA' | 'BAJISTA' | 'NEUTRAL';
+  };
 }
 
 // ============================================================================

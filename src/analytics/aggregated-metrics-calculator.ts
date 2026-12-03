@@ -8,6 +8,7 @@ import { trades } from '../db/schema.ts';
 import { eq, and } from 'drizzle-orm';
 import { InstanceConfig, AggregatedPerformanceReport } from '../core/types/instances.ts';
 import { PerformanceReport } from './types.ts';
+import { ExperimentCohortManager } from '../core/experiment-cohort-manager.ts';
 
 /**
  * Calculador de Métricas Agregadas Multi-Instancia (AggregatedMetricsCalculator).
@@ -21,7 +22,10 @@ export class AggregatedMetricsCalculator {
    * Genera el reporte consolidado de rendimiento agregando todos los trades en memoria 
    * y calculando las métricas financieras (Sharpe, Sortino, Drawdown) a nivel global de portafolio.
    */
-  public async generateAggregatedReport(configs: readonly InstanceConfig[]): Promise<AggregatedPerformanceReport> {
+  public async generateAggregatedReport(
+    configs: readonly InstanceConfig[],
+    cohortId?: string
+  ): Promise<AggregatedPerformanceReport> {
     console.log('[AggregatedMetricsCalculator] Generando reporte consolidado de rendimiento multi-instancia...');
 
     const activeCount = configs.length;
@@ -47,11 +51,16 @@ export class AggregatedMetricsCalculator {
       };
     }
 
-    // 1. Obtener todos los trades cerrados
+    // 1. Obtener todos los trades cerrados filtrados por cohorte (salvo 'ALL')
+    const targetCohort = cohortId || ExperimentCohortManager.getActiveCohortId();
     const allClosedTradesRaw = await db
       .select()
       .from(trades)
-      .where(eq(trades.status, 'CLOSED'));
+      .where(
+        targetCohort !== 'ALL'
+          ? and(eq(trades.status, 'CLOSED'), eq(trades.cohortId, targetCohort))
+          : eq(trades.status, 'CLOSED')
+      );
 
     // Ordenar cronológicamente para reconstruir la curva de equidad consolidada
     const allClosedTrades = [...allClosedTradesRaw].sort((a, b) => {

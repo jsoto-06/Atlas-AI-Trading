@@ -30,6 +30,7 @@ export class TechnicalAnalystAgent extends BaseAgent {
 
   private memoryCache: Map<string, { candles: Candle[], timestamp: number }> = new Map();
   private readonly CACHE_TTL_MS = 60000; // 1 minute memory cache for candles
+  private readonly HTF_CACHE_TTL_MS = 5 * 60000; // 5 minute cache for 1h HTF regime
 
   /**
    * Permite inyectar velas directamente en la caché de memoria (útil para ejecuciones de backtest ultra-rápidas).
@@ -37,6 +38,64 @@ export class TechnicalAnalystAgent extends BaseAgent {
   public setMemoryCache(symbol: string, timeframe: string, candles: Candle[]): void {
     const cacheKey = `${symbol}-${timeframe}`;
     this.memoryCache.set(cacheKey, { candles, timestamp: Date.now() });
+  }
+
+  /**
+   * Calcula régimen HTF (1h EMA20) para el filtro F1 de confluencia (Prioridad P3).
+   */
+  private async getHtf1hRegime(
+    symbol: string,
+    currentTimeframe: string,
+    currentCandles: Candle[]
+  ): Promise<IndicadoresCuantitativos['htf'] | undefined> {
+    try {
+      let candles1h: Candle[] = [];
+      if (currentTimeframe === '1h') {
+        candles1h = currentCandles;
+      } else {
+        const cacheKey = `${symbol}-1h`;
+        const now = Date.now();
+        const cached = this.memoryCache.get(cacheKey);
+        if (cached && now - cached.timestamp < this.HTF_CACHE_TTL_MS) {
+          candles1h = cached.candles;
+        } else if (process.env.NODE_ENV !== 'test') {
+          const provider = MarketDataFactory.getProvider();
+          if (provider && typeof provider.getCandles === 'function') {
+            const res1h = await provider.getCandles(symbol, '1h', 30);
+            if (res1h?.candles && res1h.candles.length >= 20) {
+              candles1h = res1h.candles.map((c) => ({
+                time: c.timestamp,
+                open: c.open,
+                high: c.high,
+                low: c.low,
+                close: c.close,
+                volume: c.volume,
+              }));
+              this.memoryCache.set(cacheKey, { candles: candles1h, timestamp: now });
+            }
+          }
+        }
+      }
+
+      if (candles1h.length < 20) return undefined;
+      const closes1h = candles1h.map((c) => c.close);
+      const emaHist = this.calcularHistorialEMA(closes1h, 20);
+      const ema20 = emaHist[emaHist.length - 1];
+      const lastClose = closes1h[closes1h.length - 1];
+      if (!Number.isFinite(ema20) || !Number.isFinite(lastClose) || ema20 <= 0) return undefined;
+
+      const tendencia: 'ALCISTA' | 'BAJISTA' | 'NEUTRAL' =
+        lastClose > ema20 ? 'ALCISTA' : lastClose < ema20 ? 'BAJISTA' : 'NEUTRAL';
+
+      return {
+        timeframe: '1h',
+        ema20: Number(ema20.toFixed(2)),
+        close: Number(lastClose.toFixed(2)),
+        tendencia,
+      };
+    } catch {
+      return undefined;
+    }
   }
 
   private lastFetchedMetadata: MarketDataMetadata | undefined;
@@ -453,6 +512,7 @@ export class TechnicalAnalystAgent extends BaseAgent {
     const atr = this.calcularATR(velas, 14);
     const bollinger = this.calcularBandasBollinger(preciosCierre, 20);
     const adx = this.calcularADX(velas, 14);
+    const htf = await this.getHtf1hRegime(symbol, timeframe, velas);
 
     const indicadores: IndicadoresCuantitativos = {
       rsi,
@@ -462,17 +522,23 @@ export class TechnicalAnalystAgent extends BaseAgent {
       vwap,
       atr: Number(atr.toFixed(2)),
       bollinger,
-      adx
+      adx,
+      ...(htf ? { htf } : {}),
     };
 
     // Calcular score cuantitativo preliminar (-100 a +100)
     let scoreCuant = 0;
 
-    // RSI
-    if (rsi > 70) scoreCuant -= 20; // Sobrecompra
-    else if (rsi < 30) scoreCuant += 20; // Sobreventa
-    else if (rsi > 50) scoreCuant += 10;
-    else scoreCuant -= 10;
+    // RSI adaptado al régimen (en tendencia fuerte no ir contra el impulso; en rango sí actuar por sobrecompra/sobreventa)
+    if (adx.tendenciaFuerte) {
+      if (rsi > 50) scoreCuant += (adx.direccionalidad === 'ALCISTA' && rsi > 65) ? 15 : 10;
+      else if (rsi < 50) scoreCuant -= (adx.direccionalidad === 'BAJISTA' && rsi < 35) ? 15 : 10;
+    } else {
+      if (rsi > 70) scoreCuant -= 20; // Sobrecompra en lateral
+      else if (rsi < 30) scoreCuant += 20; // Sobreventa en lateral
+      else if (rsi > 50) scoreCuant += 10;
+      else scoreCuant -= 10;
+    }
 
     // MACD
     if (macd.crossover === 'BULLISH') scoreCuant += 25;

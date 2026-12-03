@@ -9,6 +9,7 @@ import { BrokerFactory } from './brokers/broker-factory.ts';
 import { db } from '../db/index.ts';
 import { orders } from '../db/schema.ts';
 import { eq } from 'drizzle-orm';
+import { ExperimentCohortManager } from '../core/experiment-cohort-manager.ts';
 
 export type OrderStatus =
   | 'CREATED'
@@ -49,6 +50,15 @@ export class OrderManager {
 
   constructor(broker?: IExchangeBroker) {
     this.broker = broker || BrokerFactory.getDefaultBroker();
+  }
+
+  private isLiveEnvironment(): boolean {
+    const brokerRealFn = (this.broker as any)?.isReal;
+    return (
+      (typeof brokerRealFn === 'function' ? Boolean(brokerRealFn.call(this.broker)) : false) ||
+      process.env.KRAKEN_MODO_REAL === 'true' ||
+      process.env.BITGET_MODO_REAL === 'true'
+    );
   }
 
   /**
@@ -114,7 +124,7 @@ export class OrderManager {
       }
     } catch (err: any) {
       dbAvailable = false;
-      const isReal = process.env.BITGET_MODO_REAL === 'true';
+      const isReal = this.isLiveEnvironment();
       const isStrictDb = process.env.STRICT_DB_PERSISTENCE === 'true' || process.env.NODE_ENV === 'test';
 
       if (isReal || isStrictDb) {
@@ -158,11 +168,12 @@ export class OrderManager {
           leverage: managedOrder.leverage,
           status: 'CREATED',
           cycleId: managedOrder.cycleId,
+          cohortId: ExperimentCohortManager.getActiveCohortId(),
           retryCount: 0
         }).onConflictDoNothing();
         console.log(`[OrderManager] [DB PERSISTENCE] Intención de orden registrada exitosamente en DB [clientOid: ${clientOid}]`);
       } catch (err: any) {
-        const isReal = process.env.BITGET_MODO_REAL === 'true';
+        const isReal = this.isLiveEnvironment();
         const isStrictDb = process.env.STRICT_DB_PERSISTENCE === 'true' || process.env.NODE_ENV === 'test';
 
         if (isReal || isStrictDb) {
@@ -207,7 +218,7 @@ export class OrderManager {
         .set(updatePayload)
         .where(eq(orders.clientOid, clientOid));
     } catch (err: any) {
-      const isReal = process.env.BITGET_MODO_REAL === 'true';
+      const isReal = this.isLiveEnvironment();
       const isStrictDb = process.env.STRICT_DB_PERSISTENCE === 'true';
       if (isReal || isStrictDb) {
         console.error(`[OrderManager] Error crítico al actualizar estado de orden en DB (${err.message || err})`);
@@ -403,5 +414,66 @@ export class OrderManager {
 
   public getOrder(clientOid: string): ManagedOrder | undefined {
     return this.memoryStore.get(clientOid);
+  }
+
+  /**
+   * Escalamiento P2 para órdenes Stop-Limit de protección:
+   * Si una orden Stop-Limit activada sigue sin ejecutarse después de `escalationTimeoutMs` (10s),
+   * cancela la orden Stop-Limit pendiente y envía una orden MARKET reduce-only de emergencia
+   * para no dejar nunca la posición expuesta sin Stop Loss ejecutado.
+   */
+  public async escalateStopLossIfUnfilled(params: {
+    symbol: string;
+    side: 'BUY' | 'SELL';
+    contracts: number;
+    slOrderId: string;
+    triggeredAtMs: number;
+    nowMs?: number;
+    escalationTimeoutMs?: number;
+    reason?: string;
+  }): Promise<{ escalated: boolean; result?: ExecutionResult; status: 'WAITING' | 'ALREADY_FILLED' | 'ESCALATED_MARKET' | 'ERROR' }> {
+    const now = params.nowMs ?? Date.now();
+    const timeoutMs = params.escalationTimeoutMs ?? 10_000;
+
+    try {
+      const existingOrder = await this.broker.getOrderByClientOid(params.symbol, params.slOrderId);
+      const state = String(existingOrder?.state || existingOrder?.status || '').toLowerCase();
+
+      if (state === 'filled') {
+        return { escalated: false, status: 'ALREADY_FILLED' };
+      }
+
+      if (now - params.triggeredAtMs < timeoutMs) {
+        return { escalated: false, status: 'WAITING' };
+      }
+
+      if (typeof this.broker.cancelIndividualOrder === 'function') {
+        await this.broker.cancelIndividualOrder(params.symbol, params.slOrderId);
+      }
+
+      const oppositeSide = params.side === 'BUY' ? 'SELL' : 'BUY';
+      const urgentClientOid = `sl_esc_${params.slOrderId}_${now}`.substring(0, 100);
+      const marketFallback: OrderRequest = {
+        simbolo: params.symbol,
+        temporalidad: '15m',
+        lado: oppositeSide,
+        tipo: 'MARKET',
+        tamano: params.contracts,
+        reduceOnly: true,
+        executionMode: 'TAKER',
+        closeReason: params.reason || 'STOP_LOSS_ESCALATED_MARKET',
+        clientOid: urgentClientOid,
+        timestamp: now,
+      };
+
+      const res = await this.broker.executeOrder(marketFallback);
+      console.warn(
+        `[OrderManager] [P2 SL ESCALATION] Stop-Limit ${params.slOrderId} sin fill tras ${timeoutMs}ms. Escalado a MARKET reduce-only (${res.exitoso ? 'OK' : res.error}).`
+      );
+      return { escalated: res.exitoso, result: res, status: res.exitoso ? 'ESCALATED_MARKET' : 'ERROR' };
+    } catch (err: any) {
+      console.error(`[OrderManager] Error en escalamiento Stop-Limit (${params.slOrderId}): ${err.message || err}`);
+      return { escalated: false, status: 'ERROR' };
+    }
   }
 }

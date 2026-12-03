@@ -9,6 +9,7 @@ import { LearningAnalystOutput, AgentPerformanceMetrics } from './types.ts';
 import { db } from '../../db/index.ts';
 import { trades } from '../../db/schema.ts';
 import { eq, and } from 'drizzle-orm';
+import { ExperimentCohortManager } from '../../core/experiment-cohort-manager.ts';
 
 
 /**
@@ -55,14 +56,15 @@ export class LearningAgent extends BaseAgent {
     let sumaAciertos = 0;
     let sumaTotales = 0;
 
-    // 1. Intentar consultar datos históricos de operaciones cerradas reales desde DB
+    // 1. Intentar consultar datos históricos de operaciones cerradas reales desde DB (aislados por cohorte activa)
     let empiricalWins = 0;
     let empiricalTotal = 0;
     try {
+      const activeCohortId = ExperimentCohortManager.getActiveCohortId();
       const closedTrades = await db
         .select()
         .from(trades)
-        .where(and(eq(trades.symbol, symbol), eq(trades.status, 'CLOSED')));
+        .where(and(eq(trades.symbol, symbol), eq(trades.status, 'CLOSED'), eq(trades.cohortId, activeCohortId)));
       
       empiricalTotal = closedTrades.length;
       empiricalWins = closedTrades.filter(t => Number(t.pnl || 0) > 0).length;

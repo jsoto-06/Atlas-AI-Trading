@@ -121,16 +121,17 @@ export class OnChainAgent extends BaseAgent {
     const txCount = realData.transactionCount;
     const mempool = realData.mempoolSize;
 
-    // Evaluaciones heurísticas basadas en datos reales de Bitcoin
-    const nvtStatus: NVTStatusType = txCount > 350000 ? 'BULLISH' : txCount > 250000 ? 'NEUTRAL' : 'BEARISH';
-    const dormantCoinsMovement: DormantCoinsType = mempool > 150000000 ? 'HIGH' : mempool > 60000000 ? 'MEDIUM' : 'LOW';
-    const whaleActivity: WhaleActivityType = txCount > 400000 ? 'ACCUMULATING' : 'HOLDING';
+    // Evaluaciones heurísticas equilibradas basadas en datos reales de Bitcoin
+    // Umbrales calibrados a niveles actuales de red (~450k-650k tx/día) para evitar sesgo alcista permanente
+    const nvtStatus: NVTStatusType = txCount > 600000 ? 'BULLISH' : txCount < 300000 ? 'BEARISH' : 'NEUTRAL';
+    const dormantCoinsMovement: DormantCoinsType = mempool > 150000000 ? 'HIGH' : mempool < 20000000 ? 'LOW' : 'MEDIUM';
+    const whaleActivity: WhaleActivityType = txCount > 600000 ? 'ACCUMULATING' : 'HOLDING';
 
     let scoreConsolidado = 0;
-    if (nvtStatus === 'BULLISH') scoreConsolidado += 30;
-    if (nvtStatus === 'BEARISH') scoreConsolidado -= 30;
-    if (dormantCoinsMovement === 'LOW') scoreConsolidado += 20;
-    if (dormantCoinsMovement === 'HIGH') scoreConsolidado -= 20;
+    if (nvtStatus === 'BULLISH') scoreConsolidado += 15;
+    if (nvtStatus === 'BEARISH') scoreConsolidado -= 15;
+    if (dormantCoinsMovement === 'LOW') scoreConsolidado += 10;
+    if (dormantCoinsMovement === 'HIGH') scoreConsolidado -= 10;
 
     const formattedMempoolMB = (mempool / (1024 * 1024)).toFixed(2);
     const staleSuffix = realData.isStale ? ' (DATOS HISTÓRICOS DE RESPALDO)' : '';

@@ -13,7 +13,8 @@ import {
   ProtectiveOrdersResult,
   ProtectiveOrderIds,
   ProtectiveCancellationResult,
-  PositionQueryResult
+  PositionQueryResult,
+  BrokerAccountState
 } from './types.ts';
 import { mapSymbol, getProductType } from './bitget-utils.ts';
 import { PositionProtectionManager } from '../protection/position-protection-manager.ts';
@@ -386,6 +387,64 @@ export class BitgetBroker extends BaseBroker {
       console.warn(`[BitgetBroker] Aviso al obtener balance de Bitget (${error?.message || error}). Si no has guardado tus API Keys en la pestaña "Configuración API" o en .env, se utilizará 0 como salvaguarda.`);
       return 0;
     }
+  }
+
+  /**
+   * Consulta el estado contable completo (balance disponible, margen bloqueado, PnL flotante y equity total).
+   * Regla contable: equity = availableBalance + lockedMargin + unrealizedPnl.
+   */
+  public override async getAccountState(asset: string = 'USDT'): Promise<BrokerAccountState> {
+    try {
+      const isReal = process.env.BITGET_MODO_REAL === 'true';
+      const targetProductType = this.getProductType();
+      const queryAsset = isReal ? asset.toUpperCase() : (asset.toUpperCase() === 'USDT' ? 'SUSDT' : asset.toUpperCase());
+
+      const accounts = await this.sendRequest('GET', '/api/v2/mix/account/accounts', { productType: targetProductType });
+
+      if (Array.isArray(accounts) && accounts.length > 0) {
+        const matched = accounts.find((acc: any) => {
+          const coin = (acc.marginCoin || acc.coin || '').toUpperCase();
+          return coin === queryAsset || coin === asset.toUpperCase() || coin.includes('USDT');
+        }) || accounts[0];
+
+        if (matched) {
+          const availableBalance = parseFloat(matched.available || matched.availableBalance || matched.maxOpenPosAvailable || '0');
+          const lockedMargin = parseFloat(matched.locked || matched.frozen || '0');
+          const unrealizedPnl = parseFloat(matched.unrealizedPL || matched.crossUnrealizedPL || '0');
+          const totalEquity = parseFloat(matched.equity || (availableBalance + lockedMargin + unrealizedPnl).toString());
+
+          return {
+            availableBalance: Number(availableBalance.toFixed(4)),
+            lockedMargin: Number(lockedMargin.toFixed(4)),
+            unrealizedPnl: Number(unrealizedPnl.toFixed(4)),
+            totalEquity: Number(totalEquity.toFixed(4)),
+            asset,
+          };
+        }
+      }
+      const available = await this.getBalance(asset);
+      return {
+        availableBalance: available,
+        lockedMargin: 0,
+        unrealizedPnl: 0,
+        totalEquity: available,
+        asset,
+      };
+    } catch {
+      const available = await this.getBalance(asset);
+      return {
+        availableBalance: available,
+        lockedMargin: 0,
+        unrealizedPnl: 0,
+        totalEquity: available,
+        asset,
+      };
+    }
+  }
+
+  public override async getEquity(asset: string = 'USDT'): Promise<number> {
+    const state = await this.getAccountState(asset);
+    return state.totalEquity;
   }
 
 

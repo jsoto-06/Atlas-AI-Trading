@@ -7,6 +7,9 @@ export type PositionState =
   | 'IDLE'
   | 'OPENING'
   | 'OPEN'
+  | 'PARTIAL_1'
+  | 'BE_LOCKED'
+  | 'CHAND_LADDER'
   | 'CLOSING'
   | 'CLOSED'
   | 'OPENING_FAILED'
@@ -18,7 +21,10 @@ export class PositionStateMachine {
   private readonly allowedTransitions: Record<PositionState, PositionState[]> = {
     IDLE: ['OPENING'],
     OPENING: ['OPEN', 'OPENING_FAILED'],
-    OPEN: ['CLOSING', 'RECONCILIATION_REQUIRED'],
+    OPEN: ['PARTIAL_1', 'BE_LOCKED', 'CHAND_LADDER', 'CLOSING', 'RECONCILIATION_REQUIRED'],
+    PARTIAL_1: ['BE_LOCKED', 'CLOSING', 'RECONCILIATION_REQUIRED'],
+    BE_LOCKED: ['CHAND_LADDER', 'CLOSING', 'RECONCILIATION_REQUIRED'],
+    CHAND_LADDER: ['CLOSING', 'RECONCILIATION_REQUIRED'],
     CLOSING: ['CLOSED', 'CLOSING_FAILED'],
     CLOSED: ['IDLE', 'OPENING'],
     OPENING_FAILED: ['IDLE', 'RECONCILIATION_REQUIRED'],

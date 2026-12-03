@@ -74,3 +74,57 @@ export function formatKrakenContracts(symbol: string, usdAmount: number, price: 
   const rawCoinSize = usdAmount / (price || 1);
   return Math.max(0.001, Number(rawCoinSize.toFixed(4)));
 }
+
+/**
+ * Convierte un tamaño (USD nocional o moneda base) al tamaño exacto exigido por
+ * la API REST v3 REAL de Kraken Futures (/sendorder):
+ * - En contratos lineales Flexibles PF_XBTUSD, contractValueTradePrecision = 4 (mínimo 0.0001 BTC).
+ * - En contratos inversos PI_*, 1 contrato = 1 USD entero.
+ */
+export function formatKrakenRealOrderSize(
+  symbol: string,
+  usdOrBaseAmount: number,
+  price: number,
+  isBaseSize: boolean = false
+): number {
+  const krakenSym = mapKrakenSymbol(symbol);
+
+  if (symbol.toUpperCase().startsWith('PI_') || krakenSym.startsWith('PI_')) {
+    return Math.max(1, Math.round(Math.max(0, usdOrBaseAmount)));
+  }
+
+  let precision = 4;
+  let minSize = 0.0001;
+  if (krakenSym === 'PF_ETHUSD') {
+    precision = 3;
+    minSize = 0.001;
+  } else if (krakenSym === 'PF_SOLUSD') {
+    precision = 2;
+    minSize = 0.01;
+  }
+
+  const alreadyBase = isBaseSize || (krakenSym === 'PF_XBTUSD' && usdOrBaseAmount > 0 && usdOrBaseAmount < 1);
+  const rawBase = alreadyBase
+    ? Math.abs(usdOrBaseAmount)
+    : price > 0
+      ? Math.abs(usdOrBaseAmount) / price
+      : minSize;
+
+  return Math.max(minSize, Number(rawBase.toFixed(precision)));
+}
+
+/**
+ * Ajusta el precio al tickSize oficial de Kraken Futures para evitar rechazos invalidPrice:
+ * - PF_XBTUSD / PI_XBTUSD tienen tickSize = 1 (dólares enteros).
+ */
+export function formatKrakenRealPrice(symbol: string, price: number): number {
+  if (!Number.isFinite(price) || price <= 0) return price;
+  const krakenSym = mapKrakenSymbol(symbol);
+  if (krakenSym === 'PF_XBTUSD' || krakenSym === 'PI_XBTUSD') {
+    return Math.round(price);
+  }
+  if (krakenSym === 'PF_ETHUSD' || krakenSym === 'PI_ETHUSD') {
+    return Number(price.toFixed(1));
+  }
+  return Number(price.toFixed(2));
+}

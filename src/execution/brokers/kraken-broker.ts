@@ -15,14 +15,25 @@ import {
   ProtectiveOrdersResult,
   ProtectiveOrderIds,
   ProtectiveCancellationResult,
-  PositionQueryResult
+  PositionQueryResult,
+  BrokerAccountState
 } from './types.ts';
-import { mapKrakenSymbol, getKrakenBaseUrl, getKrakenPublicMarketUrl, formatKrakenContracts } from './kraken-utils.ts';
+import {
+  mapKrakenSymbol,
+  getKrakenBaseUrl,
+  getKrakenPublicMarketUrl,
+  formatKrakenContracts,
+  formatKrakenRealOrderSize,
+  formatKrakenRealPrice
+} from './kraken-utils.ts';
 import { db } from '../../db/index.ts';
 import { trades, positions, orders } from '../../db/schema.ts';
 import { eq, and } from 'drizzle-orm';
 import { KrakenExecutionListener } from '../reconciliation/kraken-execution-listener.ts';
 import { PositionProtectionManager } from '../protection/position-protection-manager.ts';
+import { CooldownManager } from '../cooldown-manager.ts';
+import { PaperAccountLedger } from '../paper-account-ledger.ts';
+import { ExperimentCohortManager } from '../../core/experiment-cohort-manager.ts';
 
 interface SimulatedPosition {
   id?: number;
@@ -41,6 +52,9 @@ interface SimulatedPosition {
   protectionStatus?: string;
   slOrderId?: string;
   tpOrderId?: string;
+  cohortId?: string;
+  entryIsMaker?: boolean;
+  entryFeeRate?: number;
 }
 
 /**
@@ -55,6 +69,21 @@ interface SimulatedPosition {
 export class KrakenFuturesBroker extends BaseBroker {
   public readonly exchangeId: ExchangeId = 'kraken';
   public readonly nombreBroker: string = 'Kraken Futures';
+
+  // Tarifas oficiales de Kraken Futures (Maker 0.02% / Taker 0.05%) y offset Stop-Limit
+  public static readonly MAKER_FEE_RATE = 0.0002;
+  public static readonly TAKER_FEE_RATE = 0.0005;
+  public static readonly SL_STOP_LIMIT_OFFSET_PCT = 0.0008;
+
+  /**
+   * Probabilidad conservadora de fill para órdenes maker en simulación/backtest P2:
+   * 0% si cruzaría el spread, 50% en alta volatilidad (>3.5%), 80% en régimen normal.
+   */
+  public static simulateMakerFillProbability(volatilityPct: number, wouldCross: boolean): number {
+    if (wouldCross) return 0;
+    if (volatilityPct > 0.035) return 0.5;
+    return 0.8;
+  }
 
   // Memoria de simulación local cuando se opera en Paper Trading
   private simBalance: number = 0;
@@ -98,7 +127,8 @@ export class KrakenFuturesBroker extends BaseBroker {
           realizedPnl: parseFloat(p.realizedPnl || '0'),
           protectionStatus: p.protectionStatus || 'UNPROTECTED',
           slOrderId: p.slOrderId || undefined,
-          tpOrderId: p.tpOrderId || undefined
+          tpOrderId: p.tpOrderId || undefined,
+          cohortId: p.cohortId || undefined
         });
 
         if (p.stopLoss || p.takeProfit) {
@@ -119,8 +149,15 @@ export class KrakenFuturesBroker extends BaseBroker {
           });
         }
       }
+      const accountState = await PaperAccountLedger.getOrReconstructBalance('kraken', 'demo', 'USDT');
+      if (accountState.source !== 'default_unpersisted') {
+        this.simBalance = accountState.availableBalanceUsd;
+      }
+
       this.hydrated = true;
-      console.log(`[KrakenFuturesBroker] [HYDRATION] ${openPositions.length} posiciones abiertas de Kraken recuperadas de PostgreSQL.`);
+      console.log(
+        `[KrakenFuturesBroker] [HYDRATION] ${openPositions.length} posiciones abiertas de Kraken recuperadas de PostgreSQL. Balance reconstruido: $${(this.simBalance > 0 ? this.simBalance : accountState.availableBalanceUsd).toFixed(4)} USD (${accountState.source}).`
+      );
       return openPositions.length;
     } catch (err: any) {
       console.warn(`[KrakenFuturesBroker] [HYDRATION] Aviso al hidratar posiciones desde DB: ${err.message || err}`);
@@ -373,15 +410,46 @@ export class KrakenFuturesBroker extends BaseBroker {
         `[KrakenFuturesBroker] Preparando orden en Kraken Futures (PAPER TRADING / DEMO) para ${mappedSymbol} (${request.lado}) [${leverageToUse}x]...`
       );
 
-      const currentPrice = await this.getMarketPrice(request.simbolo);
+      const marketPrice = await this.getMarketPrice(request.simbolo);
+      const sideRaw = request.lado || (request as any).side || 'BUY';
+      const side = String(sideRaw).toUpperCase() as 'BUY' | 'SELL';
+      const posSide = side === 'BUY' ? 'long' : 'short';
+
+      const isPostOnlyMaker =
+        request.tipo === 'LIMIT' &&
+        (request.postOnly === true || request.timeInForce === 'POST_ONLY' || request.executionMode === 'MAKER');
+      const isLimitExecution = request.tipo === 'LIMIT' && typeof request.precioLimite === 'number' && request.precioLimite > 0;
+
+      // Validación Post-Only realista: rechazar si la orden limit cruzaría el libro de inmediato
+      if (isPostOnlyMaker && isLimitExecution) {
+        const limitPx = request.precioLimite!;
+        const refAsk = request.bestAsk && request.bestAsk > 0 ? request.bestAsk : undefined;
+        const refBid = request.bestBid && request.bestBid > 0 ? request.bestBid : undefined;
+        const crosses =
+          (side === 'BUY' && refAsk !== undefined && limitPx >= refAsk) ||
+          (side === 'SELL' && refBid !== undefined && limitPx <= refBid);
+        if (crosses) {
+          console.warn(
+            `[KrakenFuturesBroker] [P2 POST-ONLY REJECTED] Orden ${side} @ $${limitPx} cruzaría top-of-book (bid=${refBid ?? 'N/A'}, ask=${refAsk ?? 'N/A'}).`
+          );
+          return {
+            exitoso: false,
+            clientOrderId,
+            executionMode: 'MAKER',
+            isMaker: false,
+            mensajeRespuesta: `Orden Post-Only cancelada para evitar pago de comisión taker (precio $${limitPx} cruzaría el spread).`,
+            timestamp: Date.now(),
+            error: 'POST_ONLY_WOULD_CROSS',
+            reintentosRealizados: 0,
+          };
+        }
+      }
+
+      const currentPrice = isLimitExecution ? request.precioLimite! : marketPrice;
       const rawTargetSize = request.tamano ?? (request as any).cantidad ?? 0;
       let contractCount = formatKrakenContracts(request.simbolo, rawTargetSize, currentPrice);
       if (contractCount <= 0) contractCount = 1;
       const targetQuantity = currentPrice > 0 ? Number((contractCount / currentPrice).toFixed(4)) : 0.01;
-
-      const sideRaw = request.lado || (request as any).side || 'BUY';
-      const side = String(sideRaw).toUpperCase() as 'BUY' | 'SELL';
-      const posSide = side === 'BUY' ? 'long' : 'short';
 
       const existing = this.simPositions.get(mappedSymbol);
 
@@ -398,12 +466,18 @@ export class KrakenFuturesBroker extends BaseBroker {
             ? (currentPrice - existing.entryPrice) * closedQuantity
             : (existing.entryPrice - currentPrice) * closedQuantity;
 
-          // Metodología de Comisiones en Futuros Kraken (PF_XBTUSD: 1 contrato = 1 USD nocional)
-          // Taker fee rate: 0.05% (0.0005) por tramo ejecutado a mercado.
-          // Comisión de apertura proporcional + Comisión de cierre a mercado = 0.10% total round-trip
-          const takerFeeRate = 0.0005;
-          const entryFeeUSD = Number((closedNominal * takerFeeRate).toFixed(4));
-          const exitFeeUSD = Number((closedNominal * takerFeeRate).toFixed(4));
+          // Metodología realista de Comisiones Maker/Taker en Futuros Kraken (PF_XBTUSD: 1 contrato = 1 USD nocional)
+          // Maker = 0.02% (0.0002), Taker = 0.05% (0.0005)
+          const entryFeeRate = existing.entryFeeRate ?? KrakenFuturesBroker.TAKER_FEE_RATE;
+          const exitIsMaker =
+            request.tipo === 'LIMIT' &&
+            (request.postOnly === true ||
+              request.timeInForce === 'POST_ONLY' ||
+              request.executionMode === 'MAKER' ||
+              request.reduceOnly === true);
+          const exitFeeRate = exitIsMaker ? KrakenFuturesBroker.MAKER_FEE_RATE : KrakenFuturesBroker.TAKER_FEE_RATE;
+          const entryFeeUSD = Number((closedNominal * entryFeeRate).toFixed(4));
+          const exitFeeUSD = Number((closedNominal * exitFeeRate).toFixed(4));
           const feeUSD = Number((entryFeeUSD + exitFeeUSD).toFixed(4));
 
           // Funding acumulado:
@@ -418,18 +492,19 @@ export class KrakenFuturesBroker extends BaseBroker {
           const netPnl = Number((grossPnl - feeUSD - (fundingUSD !== null ? fundingUSD : 0)).toFixed(4));
           const pnlPercentage = closedMargin > 0 ? Number(((netPnl / closedMargin) * 100).toFixed(2)) : 0;
 
-          const initialBalance = Number(process.env.PAPER_TRADING_BALANCE || 1000);
-          if (!this.simBalance || this.simBalance <= 0) this.simBalance = initialBalance;
-          this.simBalance = Number((this.simBalance + netPnl).toFixed(2));
-
           const isFullClose = contractCount >= existing.size;
           const remainingContracts = Math.max(0, existing.size - contractCount);
           const remainingQuantity = currentPrice > 0 ? Number((remainingContracts / currentPrice).toFixed(4)) : 0;
           const remainingNominal = remainingContracts;
           const remainingMargin = remainingNominal / leverageToUse;
           const closeReason = request.closeReason || (isFullClose ? 'NORMAL_CLOSE' : 'PARTIAL_CLOSE');
+          const tradeCohortId = existing.cohortId || ExperimentCohortManager.getActiveCohortId();
+          const releasedMargin = isFullClose ? existing.margin : closedMargin;
 
-          // Persistir atómicamente en PostgreSQL
+          let txLedgerResult: Awaited<ReturnType<typeof PaperAccountLedger.applyTradeCloseTx>> = null;
+          let txCohortResult: Awaited<ReturnType<typeof ExperimentCohortManager.recordTradeCloseTx>> = null;
+
+          // Persistir atómicamente en PostgreSQL (libro de operaciones + estado de cuenta + cohorte)
           try {
             await db.transaction(async (tx) => {
               if (isFullClose) {
@@ -478,6 +553,7 @@ export class KrakenFuturesBroker extends BaseBroker {
                     pnlPercentage: pnlPercentage.toFixed(2),
                     closeReason,
                     clientOid: clientOrderId,
+                    cohortId: tradeCohortId,
                     entryTime: new Date(existing.timestamp),
                     exitTime: new Date()
                   });
@@ -518,15 +594,48 @@ export class KrakenFuturesBroker extends BaseBroker {
                   closeReason: 'PARTIAL_CLOSE',
                   clientOid: clientOrderId,
                   positionId: existing.id,
+                  cohortId: tradeCohortId,
                   entryTime: new Date(existing.timestamp),
                   exitTime: new Date()
                 });
               }
+
+              txLedgerResult = await PaperAccountLedger.applyTradeCloseTx(tx, {
+                exchange: 'kraken',
+                mode: 'demo',
+                asset: 'USDT',
+                netPnlDeltaUsd: netPnl,
+                releasedMarginUsd: releasedMargin,
+                activeCohortId: tradeCohortId,
+              });
+
+              txCohortResult = await ExperimentCohortManager.recordTradeCloseTx(tx, {
+                cohortId: tradeCohortId,
+                netPnlUsd: netPnl,
+                nominalUsd: closedNominal,
+                feeUsd: feeUSD,
+              });
             });
           } catch (err: any) {
             console.error(`[KrakenFuturesBroker] Error al persistir cierre en DB: ${err.message || err}`);
             if (process.env.STRICT_DB_PERSISTENCE === 'true') {
               throw err;
+            }
+          }
+
+          if (txLedgerResult) {
+            this.simBalance = txLedgerResult.availableBalanceUsd;
+          } else {
+            const initialBalance = Number(process.env.PAPER_TRADING_BALANCE || 1000);
+            if (!this.simBalance || this.simBalance <= 0) this.simBalance = initialBalance;
+            this.simBalance = Number((this.simBalance + netPnl + releasedMargin).toFixed(4));
+          }
+
+          if (txCohortResult && txCohortResult.closedTradesCount >= 20 && txCohortResult.pauseReason === 'KELLY_EVALUATION_READY_20_TRADES') {
+            try {
+              await ExperimentCohortManager.generateKellyAuditReport(tradeCohortId);
+            } catch {
+              // No interrumpir flujo tras cierre ya persistido
             }
           }
 
@@ -538,6 +647,13 @@ export class KrakenFuturesBroker extends BaseBroker {
               tpOrderId: existing.tpOrderId
             });
             await PositionProtectionManager.getInstance().onPositionClosed(request.simbolo, this);
+            await CooldownManager.getInstance().recordFullClosure({
+              exchange: 'kraken',
+              symbol: request.simbolo,
+              positionId: existing.id ?? null,
+              closeReason,
+              closedAt: Date.now()
+            });
             this.executionListener.emitExecutionEvent({
               eventType: 'POSITION_CLOSED',
               exchange: 'kraken',
@@ -623,7 +739,9 @@ export class KrakenFuturesBroker extends BaseBroker {
         // Apertura de NUEVA posición
         const nominal = contractCount;
         const margin = nominal / leverageToUse;
+        const activeCohortId = ExperimentCohortManager.getActiveCohortId();
         let insertedPosId: number | undefined;
+        let openLedgerRes: Awaited<ReturnType<typeof PaperAccountLedger.applyPositionOpenTx>> = null;
 
         const slOrderId = request.stopLoss ? `sl_sim_${clientOrderId}` : undefined;
         const tpOrderId = request.takeProfit ? `tp_sim_${clientOrderId}` : undefined;
@@ -653,6 +771,7 @@ export class KrakenFuturesBroker extends BaseBroker {
               unrealizedPnl: '0',
               realizedPnl: '0',
               clientOid: clientOrderId,
+              cohortId: activeCohortId,
               openedAt: new Date()
             }).returning();
 
@@ -675,7 +794,16 @@ export class KrakenFuturesBroker extends BaseBroker {
               status: 'OPEN',
               clientOid: clientOrderId,
               positionId: insertedPosId,
+              cohortId: activeCohortId,
               entryTime: new Date()
+            });
+
+            openLedgerRes = await PaperAccountLedger.applyPositionOpenTx(tx, {
+              exchange: 'kraken',
+              mode: 'demo',
+              asset: 'USDT',
+              marginDeltaUsd: margin,
+              activeCohortId,
             });
           });
         } catch (err: any) {
@@ -683,6 +811,14 @@ export class KrakenFuturesBroker extends BaseBroker {
           if (process.env.STRICT_DB_PERSISTENCE === 'true') {
             throw err;
           }
+        }
+
+        if (openLedgerRes) {
+          this.simBalance = openLedgerRes.availableBalanceUsd;
+        } else {
+          const initialBalance = Number(process.env.PAPER_TRADING_BALANCE || 1000);
+          if (!this.simBalance || this.simBalance <= 0) this.simBalance = initialBalance;
+          this.simBalance = Number(Math.max(0, this.simBalance - margin).toFixed(4));
         }
 
         // Registrar protección en PositionProtectionManager
@@ -744,7 +880,10 @@ export class KrakenFuturesBroker extends BaseBroker {
           protectionStatus: protStatus,
           slOrderId,
           tpOrderId,
-          realizedPnl: 0
+          realizedPnl: 0,
+          cohortId: activeCohortId,
+          entryIsMaker: isPostOnlyMaker,
+          entryFeeRate: isPostOnlyMaker ? KrakenFuturesBroker.MAKER_FEE_RATE : KrakenFuturesBroker.TAKER_FEE_RATE,
         });
 
         this.executionListener.emitExecutionEvent({
@@ -766,7 +905,10 @@ export class KrakenFuturesBroker extends BaseBroker {
       }
 
       const orderId = `sim_kraken_${Date.now()}`;
-      const comisionUSD = Number((contractCount * 0.0005).toFixed(4));
+      const isMakerExec = isPostOnlyMaker || (request.tipo === 'LIMIT' && !!request.reduceOnly);
+      const feeRateApplied = isMakerExec ? KrakenFuturesBroker.MAKER_FEE_RATE : KrakenFuturesBroker.TAKER_FEE_RATE;
+      const comisionUSD = Number((contractCount * feeRateApplied).toFixed(4));
+      const executionMode = request.executionMode || (isMakerExec ? 'MAKER' : request.timeInForce === 'IOC' ? 'LIMIT_IOC' : 'TAKER');
 
       this.simOrders.set(clientOrderId, {
         orderId,
@@ -777,7 +919,7 @@ export class KrakenFuturesBroker extends BaseBroker {
         size: contractCount.toString()
       });
 
-      console.log(`[KrakenFuturesBroker] [PAPER TRADING] Orden simulada de Kraken Futures ejecutada a $${currentPrice.toLocaleString()} USD. Contratos: ${contractCount}.`);
+      console.log(`[KrakenFuturesBroker] [PAPER TRADING] Orden simulada de Kraken Futures ejecutada a $${currentPrice.toLocaleString()} USD (${executionMode}). Contratos: ${contractCount}.`);
 
       return {
         exitoso: true,
@@ -786,7 +928,9 @@ export class KrakenFuturesBroker extends BaseBroker {
         precioEjecutado: currentPrice,
         tamanoEjecutado: contractCount,
         comisionUSD,
-        mensajeRespuesta: `[PAPER TRADING KRAKEN] Orden simulada ejecutada a $${currentPrice.toLocaleString()} USD (${contractCount} contratos).`,
+        isMaker: isMakerExec,
+        executionMode,
+        mensajeRespuesta: `[PAPER TRADING KRAKEN] Orden ${executionMode} simulada ejecutada a $${currentPrice.toLocaleString()} USD (${contractCount} contratos).`,
         timestamp: Date.now(),
         reintentosRealizados: 0
       };
@@ -799,33 +943,165 @@ export class KrakenFuturesBroker extends BaseBroker {
 
     const transaccion = async (): Promise<ExecutionResult> => {
       const currentPrice = await this.getMarketPrice(request.simbolo);
-      const contractCount = formatKrakenContracts(request.simbolo, request.tamano, currentPrice);
+      const realOrderSize = formatKrakenRealOrderSize(
+        request.simbolo,
+        request.tamano,
+        currentPrice,
+        Boolean(request.tamanoEnBase)
+      );
 
       const endpoint = '/sendorder';
+      const resolvedOrderType =
+        request.tipo.toLowerCase() === 'market'
+          ? 'mkt'
+          : request.postOnly
+            ? 'post'
+            : request.timeInForce === 'IOC'
+              ? 'ioc'
+              : 'lmt';
+      const snappedLimitPrice =
+        request.tipo.toLowerCase() === 'limit' && request.precioLimite
+          ? formatKrakenRealPrice(request.simbolo, request.precioLimite)
+          : undefined;
+
       const payload: Record<string, any> = {
-        orderType: request.tipo.toLowerCase() === 'market' ? 'mkt' : 'lmt',
+        orderType: resolvedOrderType,
         symbol: mappedSymbol,
         side: request.lado.toLowerCase(),
-        size: contractCount,
+        size: realOrderSize,
         cliOrdId: clientOrderId.substring(0, 100)
       };
 
-      if (request.tipo.toLowerCase() === 'limit' && request.precioLimite) {
-        payload.limitPrice = request.precioLimite;
+      if (snappedLimitPrice && snappedLimitPrice > 0) {
+        payload.limitPrice = snappedLimitPrice;
+      }
+      if (request.reduceOnly) {
+        payload.reduceOnly = true;
       }
 
       console.log(`[KrakenFuturesBroker] [POST ${endpoint}] Despachando a API Kraken:`, JSON.stringify(payload));
       const res = await this.sendSignedRequest('POST', endpoint, payload);
 
       const sendStatus = res.sendStatus || {};
+      const rawStatus = String(sendStatus.status || '').toLowerCase();
       const orderId = sendStatus.order_id || `kraken_ord_${clientOrderId}`;
-      const priceExecuted = parseFloat(sendStatus.price || currentPrice.toString());
-      const sizeExecuted = parseFloat(sendStatus.size || contractCount.toString());
-      // Utilizar la comisión reportada por Kraken si está disponible; si no, calcular sobre el nocional real (1 contrato = 1 USD en PF_)
+
+      if (rawStatus === 'postwouldexecute') {
+        console.warn(`[KrakenFuturesBroker] [REAL P2 POST-ONLY] Orden ${clientOrderId} cruzaría spread (postWouldExecute).`);
+        return {
+          exitoso: false,
+          orderId,
+          clientOrderId,
+          executionMode: 'MAKER',
+          isMaker: false,
+          mensajeRespuesta: 'Orden Post-Only cancelada por Kraken (postWouldExecute) para evitar fee taker.',
+          timestamp: Date.now(),
+          error: 'POST_ONLY_WOULD_CROSS',
+          reintentosRealizados: 0
+        };
+      }
+
+      let finalStatus = rawStatus;
+      let priceExecuted = parseFloat(sendStatus.price || (snappedLimitPrice ?? currentPrice).toString());
+      let sizeExecuted = parseFloat(sendStatus.size || realOrderSize.toString());
+
+      // Kraken /sendorder suele retornar status='placed' junto con orderEvents=[{type:'EXECUTION',...}] en órdenes ejecutadas al instante (mkt/ioc/lmt)
+      const orderEvents: any[] = Array.isArray(sendStatus.orderEvents) ? sendStatus.orderEvents : [];
+      const execEvents = orderEvents.filter((ev) => String(ev?.type || '').toUpperCase() === 'EXECUTION');
+      if (execEvents.length > 0) {
+        const totalExecAmt = execEvents.reduce((sum, ev) => sum + Number(ev.amount || 0), 0);
+        const totalNotional = execEvents.reduce(
+          (sum, ev) => sum + Number(ev.amount || 0) * Number(ev.price || priceExecuted || 0),
+          0
+        );
+        if (totalExecAmt > 0) {
+          sizeExecuted = totalExecAmt;
+          priceExecuted = totalNotional > 0 ? totalNotional / totalExecAmt : priceExecuted;
+          finalStatus = 'filled';
+        }
+      }
+
+      // Si una orden LIMIT/POST queda 'placed' sin EXECUTION inmediata, esperar brevemente confirmación de fill antes de colocar SL/TP reduceOnly
+      if (finalStatus === 'placed' && (resolvedOrderType === 'post' || resolvedOrderType === 'lmt')) {
+        const pollDelayMs = process.env.NODE_ENV === 'test' ? 5 : 1500;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          await new Promise((r) => setTimeout(r, pollDelayMs));
+          const check = await this.getOrderByClientOid(request.simbolo, clientOrderId, orderId);
+          const checkState = String(check?.state || check?.status || '').toLowerCase();
+          if (checkState === 'filled' || checkState === 'partiallyfilled') {
+            finalStatus = checkState;
+            if (check?.priceAvg && parseFloat(check.priceAvg) > 0) {
+              priceExecuted = parseFloat(check.priceAvg);
+            }
+            if (check?.size && parseFloat(check.size) > 0) {
+              sizeExecuted = parseFloat(check.size);
+            }
+            break;
+          }
+        }
+
+        // Verificación de salvaguarda final contra /fills antes de declarar timeout
+        if (finalStatus === 'placed') {
+          try {
+            const fillsRes = await this.sendSignedRequest('GET', '/fills');
+            const fill = fillsRes?.fills?.find(
+              (f: any) => (clientOrderId && f.cliOrdId === clientOrderId) || (orderId && f.order_id === orderId)
+            );
+            if (fill) {
+              finalStatus = 'filled';
+              if (fill.price && parseFloat(fill.price) > 0) {
+                priceExecuted = parseFloat(fill.price);
+              }
+              if (fill.size && parseFloat(fill.size) > 0) {
+                sizeExecuted = parseFloat(fill.size);
+              }
+            }
+          } catch (fillErr: any) {
+            console.warn(`[KrakenFuturesBroker] Error en verificación de salvaguarda de fills: ${fillErr.message}`);
+          }
+        }
+
+        if (finalStatus === 'placed') {
+          await this.cancelIndividualOrder(request.simbolo, orderId || clientOrderId);
+          console.warn(`[KrakenFuturesBroker] [REAL POST-ONLY TIMEOUT] Orden ${clientOrderId} no se llenó en ventana de espera; cancelada de forma segura.`);
+          return {
+            exitoso: false,
+            orderId,
+            clientOrderId,
+            executionMode: 'MAKER',
+            isMaker: false,
+            mensajeRespuesta: 'Orden Post-Only no se ejecutó dentro del timeout y fue cancelada sin abrir posición.',
+            timestamp: Date.now(),
+            error: 'POST_ONLY_UNFILLED_TIMEOUT',
+            reintentosRealizados: 0
+          };
+        }
+      }
+
+      if (finalStatus !== 'filled' && finalStatus !== 'partiallyfilled') {
+        const reason = sendStatus.error || rawStatus || 'ORDER_NOT_FILLED';
+        console.warn(`[KrakenFuturesBroker] [REAL] Orden ${clientOrderId} no ejecutada (status=${rawStatus}, reason=${reason}).`);
+        return {
+          exitoso: false,
+          orderId,
+          clientOrderId,
+          executionMode: resolvedOrderType === 'post' ? 'MAKER' : resolvedOrderType === 'ioc' ? 'LIMIT_IOC' : 'TAKER',
+          isMaker: false,
+          mensajeRespuesta: `Orden en Kraken no ejecutada (${reason}).`,
+          timestamp: Date.now(),
+          error: `KRAKEN_ORDER_${String(reason).toUpperCase()}`,
+          reintentosRealizados: 0
+        };
+      }
+
+      const isMakerReal = resolvedOrderType === 'post';
+      const isLinearBase = !mappedSymbol.startsWith('PI_');
+      const notionalExecuted = isLinearBase ? sizeExecuted * priceExecuted : sizeExecuted;
       const reportedFee = sendStatus.fee !== undefined ? parseFloat(sendStatus.fee) : undefined;
+      const fallbackRate = isMakerReal ? KrakenFuturesBroker.MAKER_FEE_RATE : KrakenFuturesBroker.TAKER_FEE_RATE;
       const comisionUSD = (reportedFee !== undefined && !isNaN(reportedFee))
         ? reportedFee
-        : Number((sizeExecuted * 0.0005).toFixed(4));
+        : Number((notionalExecuted * fallbackRate).toFixed(4));
 
       return {
         exitoso: true,
@@ -834,7 +1110,9 @@ export class KrakenFuturesBroker extends BaseBroker {
         precioEjecutado: priceExecuted,
         tamanoEjecutado: sizeExecuted,
         comisionUSD,
-        mensajeRespuesta: `Orden en Kraken Futures (REAL) colocada exitosamente. ID: ${orderId}, Símbolo: ${mappedSymbol}, Tamaño: ${sizeExecuted} contratos.`,
+        isMaker: isMakerReal,
+        executionMode: request.executionMode || (isMakerReal ? 'MAKER' : resolvedOrderType === 'ioc' ? 'LIMIT_IOC' : 'TAKER'),
+        mensajeRespuesta: `Orden en Kraken Futures (REAL) ejecutada. ID: ${orderId}, Símbolo: ${mappedSymbol}, Tamaño: ${sizeExecuted} ${isLinearBase ? 'BTC' : 'contratos'} (~$${notionalExecuted.toFixed(2)} USD).`,
         timestamp: Date.now(),
         reintentosRealizados: 0
       };
@@ -842,27 +1120,104 @@ export class KrakenFuturesBroker extends BaseBroker {
 
     const resultado = await this.runWithExponentialBackoff(transaccion);
 
-    if (resultado.exito && resultado.resultado) {
+    if (resultado.exito && resultado.resultado?.exitoso) {
+      const execRes = resultado.resultado;
+      const execPrice = execRes.precioEjecutado || 0;
+      const execSize = execRes.tamanoEjecutado || 0;
+      const isLinearBase = !mappedSymbol.startsWith('PI_');
+      const notionalUsd = isLinearBase ? execSize * execPrice : execSize;
+      const marginUsd = notionalUsd / leverageToUse;
+      const snappedSl = request.stopLoss ? formatKrakenRealPrice(request.simbolo, request.stopLoss) : 0;
+      const snappedTp = request.takeProfit ? formatKrakenRealPrice(request.simbolo, request.takeProfit) : 0;
+
+      // Persistir posición/trade real en PostgreSQL para panel, reconciliación y cohorte
+      let dbPositionId: number | undefined;
+      if (!request.reduceOnly && execPrice > 0 && execSize > 0) {
+        try {
+          const activeCohortId = ExperimentCohortManager.getActiveCohortId();
+          await db.transaction(async (tx) => {
+            const [insertedPos] = await tx.insert(positions).values({
+              userId: 1,
+              symbol: request.simbolo,
+              exchange: 'kraken',
+              side: request.lado === 'BUY' ? 'LONG' : 'SHORT',
+              status: 'OPEN',
+              contracts: execSize.toString(),
+              quantity: execSize.toString(),
+              nominal: notionalUsd.toFixed(2),
+              margin: marginUsd.toFixed(2),
+              leverage: leverageToUse,
+              entryPrice: execPrice.toString(),
+              stopLoss: snappedSl > 0 ? snappedSl.toString() : null,
+              takeProfit: snappedTp > 0 ? snappedTp.toString() : null,
+              protectionStatus: 'UNPROTECTED',
+              protectionMethod: 'ATR_DYNAMIC',
+              unrealizedPnl: '0',
+              realizedPnl: '0',
+              clientOid: clientOrderId,
+              cohortId: activeCohortId,
+              openedAt: new Date()
+            }).returning();
+            dbPositionId = insertedPos?.id;
+
+            await tx.insert(trades).values({
+              userId: 1,
+              symbol: request.simbolo,
+              exchange: 'kraken',
+              side: request.lado === 'BUY' ? 'LONG' : 'SHORT',
+              positionType: 'futures',
+              leverage: leverageToUse,
+              entryPrice: execPrice.toString(),
+              contracts: execSize.toString(),
+              quantity: execSize.toString(),
+              nominal: notionalUsd.toFixed(2),
+              margin: marginUsd.toFixed(2),
+              stopLoss: snappedSl > 0 ? snappedSl.toString() : null,
+              takeProfit: snappedTp > 0 ? snappedTp.toString() : null,
+              status: 'OPEN',
+              clientOid: clientOrderId,
+              positionId: dbPositionId,
+              cohortId: activeCohortId,
+              entryTime: new Date()
+            });
+          });
+        } catch (dbErr: any) {
+          console.warn(`[KrakenFuturesBroker] [REAL] Aviso al persistir posición real en DB: ${dbErr.message || dbErr}`);
+        }
+      }
+
       // Configurar órdenes protectoras nativas independientes (reduceOnly)
-      if (request.stopLoss || request.takeProfit) {
+      if (snappedSl > 0 || snappedTp > 0) {
         try {
           const protResult = await this.setupProtectiveOrders({
             symbol: request.simbolo,
             side: request.lado,
-            contracts: resultado.resultado.tamanoEjecutado || 1,
-            stopLoss: request.stopLoss || 0,
-            takeProfit: request.takeProfit || 0,
+            contracts: execSize,
+            stopLoss: snappedSl,
+            takeProfit: snappedTp,
             clientOid: clientOrderId
           });
 
+          if (dbPositionId) {
+            try {
+              await db.update(positions).set({
+                protectionStatus: protResult.status,
+                slOrderId: protResult.slOrderId || null,
+                tpOrderId: protResult.tpOrderId || null,
+                lastProtectionValidation: new Date(),
+                updatedAt: new Date()
+              }).where(eq(positions.id, dbPositionId));
+            } catch {}
+          }
+
           await PositionProtectionManager.getInstance().registerProtection({
-            positionId: resultado.resultado.orderId || clientOrderId,
+            positionId: dbPositionId ?? execRes.orderId ?? clientOrderId,
             exchange: 'kraken',
             symbol: request.simbolo,
             side: request.lado === 'BUY' ? 'LONG' : 'SHORT',
-            entryPrice: resultado.resultado.precioEjecutado || 0,
-            stopLoss: request.stopLoss || 0,
-            takeProfit: request.takeProfit || 0,
+            entryPrice: execPrice,
+            stopLoss: snappedSl,
+            takeProfit: snappedTp,
             calculationMethod: 'ATR_DYNAMIC',
             timestamp: Date.now(),
             status: protResult.status as any,
@@ -875,6 +1230,11 @@ export class KrakenFuturesBroker extends BaseBroker {
         }
       }
 
+      return {
+        ...execRes,
+        reintentosRealizados: resultado.intentos - 1
+      };
+    } else if (resultado.exito && resultado.resultado) {
       return {
         ...resultado.resultado,
         reintentosRealizados: resultado.intentos - 1
@@ -897,9 +1257,12 @@ export class KrakenFuturesBroker extends BaseBroker {
    */
   public async getBalance(asset: string = 'USDT'): Promise<number> {
     if (!this.isReal()) {
+      if (!this.hydrated) {
+        await this.hydrateFromDb();
+      }
       const initialBalance = Number(process.env.PAPER_TRADING_BALANCE || 1000);
       const balance = this.simBalance > 0 ? this.simBalance : initialBalance;
-      console.log(`[KrakenFuturesBroker] Paper Trading: Saldo de simulación Kraken Futures: $${balance.toFixed(2)} USD`);
+      console.log(`[KrakenFuturesBroker] Paper Trading: Saldo de simulación Kraken Futures: $${balance.toFixed(4)} USD`);
       return balance;
     }
 
@@ -931,6 +1294,115 @@ export class KrakenFuturesBroker extends BaseBroker {
       console.warn(`[KrakenFuturesBroker] Aviso al consultar balance: ${err.message}. Retornando 0 como salvaguarda.`);
       return 0;
     }
+  }
+
+  /**
+   * Consulta el estado contable completo (balance disponible, margen bloqueado, PnL flotante y equity total).
+   * Regla contable: equity = availableBalance + lockedMargin + unrealizedPnl.
+   * El margen bloqueado NUNCA se contabiliza como pérdida.
+   */
+  public override async getAccountState(asset: string = 'USDT'): Promise<BrokerAccountState> {
+    if (!this.isReal()) {
+      if (!this.hydrated) {
+        await this.hydrateFromDb();
+      }
+      let availableBalance = this.simBalance;
+      let lockedMargin = 0;
+      let unrealizedPnl = 0;
+
+      for (const pos of this.simPositions.values()) {
+        if (pos && pos.size > 0) {
+          if (pos.margin && Number.isFinite(pos.margin)) {
+            lockedMargin += pos.margin;
+          }
+          let currentPrice = pos.entryPrice;
+          try {
+            currentPrice = await this.getMarketPrice(pos.symbol);
+          } catch {
+            currentPrice = pos.entryPrice;
+          }
+          const coinQty = currentPrice > 0 ? Number((pos.size / currentPrice).toFixed(4)) : 0.01;
+          const pnl = pos.side === 'long'
+            ? (currentPrice - pos.entryPrice) * coinQty
+            : (pos.entryPrice - currentPrice) * coinQty;
+          if (Number.isFinite(pnl)) {
+            unrealizedPnl += pnl;
+          }
+        }
+      }
+
+      if (!availableBalance || availableBalance <= 0) {
+        try {
+          const ledgerState = await PaperAccountLedger.getOrReconstructBalance('kraken', 'demo', asset);
+          if (ledgerState.source !== 'default_unpersisted') {
+            availableBalance = ledgerState.availableBalanceUsd;
+            if (lockedMargin === 0) lockedMargin = ledgerState.lockedMarginUsd;
+          }
+        } catch {}
+      }
+
+      const initialBalance = Number(process.env.PAPER_TRADING_BALANCE || 1000);
+      if (!availableBalance || availableBalance <= 0) {
+        availableBalance = initialBalance;
+      }
+
+      availableBalance = Number(availableBalance.toFixed(4));
+      lockedMargin = Number(lockedMargin.toFixed(4));
+      unrealizedPnl = Number(unrealizedPnl.toFixed(4));
+      const totalEquity = Number((availableBalance + lockedMargin + unrealizedPnl).toFixed(4));
+
+      return {
+        availableBalance,
+        lockedMargin,
+        unrealizedPnl,
+        totalEquity,
+        asset,
+      };
+    }
+
+    // Modo REAL
+    try {
+      const res = await this.sendSignedRequest('GET', '/accounts');
+      if (res?.accounts?.flex) {
+        const flex = res.accounts.flex;
+        const availableBalance = parseFloat(flex.availableMargin || '0');
+        const lockedMargin = parseFloat(flex.initialMargin || '0');
+        const unrealizedPnl = parseFloat(flex.unrealizedPnl || '0');
+        const totalEquity = parseFloat(
+          flex.portfolioValue || flex.marginEquity || (availableBalance + lockedMargin + unrealizedPnl).toString()
+        );
+        return {
+          availableBalance: Number(availableBalance.toFixed(4)),
+          lockedMargin: Number(lockedMargin.toFixed(4)),
+          unrealizedPnl: Number(unrealizedPnl.toFixed(4)),
+          totalEquity: Number(totalEquity.toFixed(4)),
+          asset,
+        };
+      }
+      const available = await this.getBalance(asset);
+      return {
+        availableBalance: available,
+        lockedMargin: 0,
+        unrealizedPnl: 0,
+        totalEquity: available,
+        asset,
+      };
+    } catch (err: any) {
+      console.warn(`[KrakenFuturesBroker] Error al obtener estado de cuenta: ${err.message}.`);
+      const available = await this.getBalance(asset);
+      return {
+        availableBalance: available,
+        lockedMargin: 0,
+        unrealizedPnl: 0,
+        totalEquity: available,
+        asset,
+      };
+    }
+  }
+
+  public override async getEquity(asset: string = 'USDT'): Promise<number> {
+    const state = await this.getAccountState(asset);
+    return state.totalEquity;
   }
 
   /**
@@ -968,14 +1440,15 @@ export class KrakenFuturesBroker extends BaseBroker {
             unrealizedPnl: Number(pnl.toFixed(2)),
             holdSide: simPos.side,
             rawSymbol: mappedSymbol,
-            stopLoss: simPos.stopLoss || protection?.stopLoss,
-            takeProfit: simPos.takeProfit || protection?.takeProfit,
+            stopLoss: protection?.stopLoss || simPos.stopLoss,
+            takeProfit: protection?.takeProfit || simPos.takeProfit,
             protectionStatus: (simPos.protectionStatus || protection?.status || (simPos.stopLoss && simPos.takeProfit ? 'PROTECTED' : 'UNPROTECTED')) as any,
             protectionMethod: (protection?.calculationMethod || 'ATR_DYNAMIC') as any,
             slOrderId: simPos.slOrderId || protection?.slOrderId,
             tpOrderId: simPos.tpOrderId || protection?.tpOrderId,
             lastValidated: protection?.lastValidated || Date.now(),
-            queryVerified: true
+            queryVerified: true,
+            openedAt: simPos.timestamp
           }
         };
       }
@@ -1099,17 +1572,70 @@ export class KrakenFuturesBroker extends BaseBroker {
       }
 
       const oppositeSide = pos.holdSide === 'long' ? 'sell' : 'buy';
+      const closeSize = formatKrakenRealOrderSize(symbol, Math.abs(pos.size), pos.entryPrice, Math.abs(pos.size) < 1);
       const endpoint = '/sendorder';
       const payload = {
         orderType: 'mkt',
         symbol: mappedSymbol,
         side: oppositeSide,
-        size: Math.abs(pos.size),
+        size: closeSize,
         reduceOnly: true
       };
 
       console.log(`[KrakenFuturesBroker] Cerrando posición con orden de reducción:`, payload);
       const res = await this.sendSignedRequest('POST', endpoint, payload);
+
+      // Cerrar registro en PostgreSQL + actualizar cohorte activa
+      try {
+        const marketPx = await this.getMarketPrice(symbol);
+        const exitPrice = parseFloat(res?.sendStatus?.price || marketPx.toString()) || marketPx;
+        const isLinearBase = !mappedSymbol.startsWith('PI_');
+        const baseQty = isLinearBase ? closeSize : (pos.entryPrice > 0 ? closeSize / pos.entryPrice : 0);
+        const grossPnl = pos.holdSide === 'long'
+          ? Number(((exitPrice - pos.entryPrice) * baseQty).toFixed(4))
+          : Number(((pos.entryPrice - exitPrice) * baseQty).toFixed(4));
+        const closedNominal = baseQty * exitPrice;
+        const feeUsd = Number((closedNominal * (KrakenFuturesBroker.MAKER_FEE_RATE + KrakenFuturesBroker.TAKER_FEE_RATE)).toFixed(4));
+        const netPnl = Number((grossPnl - feeUsd).toFixed(4));
+        const activeCohortId = ExperimentCohortManager.getActiveCohortId();
+
+        await db.transaction(async (tx) => {
+          const openRows = await tx
+            .select()
+            .from(positions)
+            .where(and(eq(positions.symbol, symbol), eq(positions.exchange, 'kraken'), eq(positions.status, 'OPEN')));
+          for (const openPos of openRows) {
+            await tx.update(positions).set({
+              status: 'CLOSED',
+              exitPrice: exitPrice.toString(),
+              realizedPnl: (Number(openPos.realizedPnl || 0) + netPnl).toFixed(4),
+              closeReason: 'NORMAL_CLOSE',
+              closedAt: new Date(),
+              updatedAt: new Date()
+            }).where(eq(positions.id, openPos.id));
+
+            await tx.update(trades).set({
+              status: 'CLOSED',
+              exitPrice: exitPrice.toString(),
+              grossPnl: grossPnl.toString(),
+              fee: feeUsd.toString(),
+              netPnl: netPnl.toString(),
+              pnl: netPnl.toString(),
+              closeReason: 'NORMAL_CLOSE',
+              exitTime: new Date()
+            }).where(and(eq(trades.positionId, openPos.id), eq(trades.status, 'OPEN')));
+          }
+
+          await ExperimentCohortManager.recordTradeCloseTx(tx, {
+            cohortId: activeCohortId,
+            netPnlUsd: netPnl,
+            nominalUsd: closedNominal,
+            feeUsd,
+          });
+        });
+      } catch (dbCloseErr: any) {
+        console.warn(`[KrakenFuturesBroker] [REAL] Aviso al registrar cierre en DB/cohorte: ${dbCloseErr.message || dbCloseErr}`);
+      }
 
       // Cancelar exclusivamente las órdenes protectoras individuales de esta posición
       const protection = PositionProtectionManager.getInstance().getProtection(symbol);
@@ -1120,6 +1646,13 @@ export class KrakenFuturesBroker extends BaseBroker {
         });
       }
       await PositionProtectionManager.getInstance().onPositionClosed(symbol, this);
+      await CooldownManager.getInstance().recordFullClosure({
+        exchange: 'kraken',
+        symbol,
+        positionId: typeof protection?.positionId === 'number' ? protection.positionId : null,
+        closeReason: 'CLOSE_POSITION',
+        closedAt: Date.now()
+      });
 
       return {
         exitoso: true,
@@ -1140,9 +1673,9 @@ export class KrakenFuturesBroker extends BaseBroker {
   }
 
   /**
-   * Consulta una orden por su clientOid idempotente.
+   * Consulta una orden por su clientOid idempotente o orderId.
    */
-  public async getOrderByClientOid(symbol: string, clientOid: string): Promise<OrderQueryInfo | null> {
+  public async getOrderByClientOid(symbol: string, clientOid: string, orderId?: string): Promise<OrderQueryInfo | null> {
     if (!this.isReal()) {
       const cached = this.simOrders.get(clientOid);
       if (cached) return cached;
@@ -1167,20 +1700,45 @@ export class KrakenFuturesBroker extends BaseBroker {
 
     try {
       console.log(`[KrakenFuturesBroker] Consultando estado de orden por cliOrdId (${clientOid})...`);
-      const res = await this.sendSignedRequest('GET', '/orders/status', { cliOrdId: clientOid });
+      const params: any = clientOid ? { cliOrdId: clientOid } : { orderId };
+      const res = await this.sendSignedRequest('GET', '/orders/status', params);
 
-      if (res.order) {
+      // Kraken Futures devuelve { result: 'success', orders: [...] } o { result: 'success', order: {...} }
+      const ord = res?.order || (Array.isArray(res?.orders) && res.orders.length > 0 ? res.orders[0] : null);
+
+      if (ord) {
         return {
-          orderId: res.order.orderId,
-          clientOid: res.order.cliOrdId,
-          symbol: res.order.symbol,
-          state: res.order.status,
-          status: res.order.status,
-          price: res.order.price?.toString(),
-          priceAvg: res.order.avgPrice?.toString() || res.order.price?.toString(),
-          size: res.order.size?.toString()
+          orderId: ord.orderId || ord.order_id || orderId,
+          clientOid: ord.cliOrdId || ord.clientOid || clientOid,
+          symbol: ord.symbol,
+          state: ord.status || ord.state,
+          status: ord.status || ord.state,
+          price: ord.price?.toString(),
+          priceAvg: ord.avgPrice?.toString() || ord.priceAvg?.toString() || ord.price?.toString(),
+          size: ord.size?.toString() || ord.filledSize?.toString() || ord.amount?.toString()
         };
       }
+
+      // Fallback: Si no está en /orders/status (ej. orden completada que pasó inmediatamente a fills), consultar /fills
+      try {
+        const fillsRes = await this.sendSignedRequest('GET', '/fills');
+        const fill = fillsRes?.fills?.find(
+          (f: any) => (clientOid && f.cliOrdId === clientOid) || (orderId && f.order_id === orderId)
+        );
+        if (fill) {
+          return {
+            orderId: fill.order_id || orderId,
+            clientOid: fill.cliOrdId || clientOid,
+            symbol: fill.symbol || symbol,
+            state: 'filled',
+            status: 'filled',
+            price: fill.price?.toString(),
+            priceAvg: fill.price?.toString(),
+            size: fill.size?.toString()
+          };
+        }
+      } catch {}
+
       return null;
     } catch (err: any) {
       console.warn(`[KrakenFuturesBroker] Orden con cliOrdId (${clientOid}) no encontrada: ${err.message}`);
@@ -1208,6 +1766,15 @@ export class KrakenFuturesBroker extends BaseBroker {
 
     const slClientOid = `sl_${baseClientOid}`.substring(0, 100);
     const tpClientOid = `tp_${baseClientOid}`.substring(0, 100);
+    const slOrderType = request.slOrderType || 'STOP_LIMIT';
+    const tpOrderType = request.tpOrderType || 'LIMIT_POST_ONLY';
+    const slLimitPrice =
+      request.stopLoss && request.stopLoss > 0
+        ? request.slLimitPrice ||
+          (oppositeSide === 'sell'
+            ? Number((request.stopLoss * (1 - KrakenFuturesBroker.SL_STOP_LIMIT_OFFSET_PCT)).toFixed(2))
+            : Number((request.stopLoss * (1 + KrakenFuturesBroker.SL_STOP_LIMIT_OFFSET_PCT)).toFixed(2)))
+        : undefined;
 
     // MODO PAPER TRADING / SIMULACIÓN
     if (!isReal) {
@@ -1221,7 +1788,9 @@ export class KrakenFuturesBroker extends BaseBroker {
           cliOrdId: slClientOid,
           symbol: mappedSymbol,
           status: 'open',
+          orderType: slOrderType,
           price: request.stopLoss.toString(),
+          limitPrice: slLimitPrice?.toString(),
           size: contractCount.toString()
         });
       }
@@ -1233,6 +1802,9 @@ export class KrakenFuturesBroker extends BaseBroker {
           cliOrdId: tpClientOid,
           symbol: mappedSymbol,
           status: 'open',
+          orderType: tpOrderType,
+          reduceOnly: true,
+          postOnly: tpOrderType === 'LIMIT_POST_ONLY',
           price: request.takeProfit.toString(),
           size: contractCount.toString()
         });
@@ -1253,13 +1825,16 @@ export class KrakenFuturesBroker extends BaseBroker {
         simPos.protectionStatus = status;
       }
 
-      console.log(`[KrakenFuturesBroker] [PAPER TRADING] Órdenes protectoras configuradas: SL=${request.stopLoss} (${slOrderId}), TP=${request.takeProfit} (${tpOrderId}) -> Estado: ${status}`);
+      console.log(`[KrakenFuturesBroker] [PAPER TRADING] Órdenes protectoras P2 configuradas: SL=${request.stopLoss} (${slOrderType}, limit=${slLimitPrice ?? 'N/A'}), TP=${request.takeProfit} (${tpOrderType}) -> Estado: ${status}`);
 
       return {
         success: true,
         status,
         slOrderId,
-        tpOrderId
+        tpOrderId,
+        slOrderType,
+        tpOrderType,
+        slLimitPrice
       };
     }
 
@@ -1267,51 +1842,74 @@ export class KrakenFuturesBroker extends BaseBroker {
     let slOrderId: string | undefined;
     let tpOrderId: string | undefined;
     const errors: string[] = [];
+    const realContractCount = formatKrakenRealOrderSize(
+      request.symbol,
+      contractCount,
+      request.stopLoss || request.takeProfit || 1,
+      contractCount > 0 && contractCount < 1
+    );
+    const snappedStopLoss = request.stopLoss ? formatKrakenRealPrice(request.symbol, request.stopLoss) : 0;
+    const snappedSlLimit = slLimitPrice ? formatKrakenRealPrice(request.symbol, slLimitPrice) : undefined;
+    const snappedTakeProfit = request.takeProfit ? formatKrakenRealPrice(request.symbol, request.takeProfit) : 0;
 
-    // 1. Colocar orden Stop Loss en Kraken Futures
-    if (request.stopLoss && request.stopLoss > 0) {
+    // 1. Colocar orden Stop-Limit reduce-only en Kraken Futures (offset contra slippage extremo)
+    if (snappedStopLoss > 0) {
       try {
-        const slPayload = {
+        const slPayload: Record<string, any> = {
           orderType: 'stp',
           symbol: mappedSymbol,
           side: oppositeSide,
-          size: contractCount,
-          stopPrice: request.stopLoss,
+          size: realContractCount,
+          stopPrice: snappedStopLoss,
           reduceOnly: true,
           triggerSignal: 'mark',
           cliOrdId: slClientOid
         };
-        console.log(`[KrakenFuturesBroker] [REAL] Enviando Stop Loss reduce-only a Kraken Futures:`, JSON.stringify(slPayload));
+        if (slOrderType === 'STOP_LIMIT' && snappedSlLimit) {
+          slPayload.limitPrice = snappedSlLimit;
+        }
+        console.log(`[KrakenFuturesBroker] [REAL] Enviando Stop-Limit reduce-only a Kraken Futures:`, JSON.stringify(slPayload));
         const res = await this.sendSignedRequest('POST', '/sendorder', slPayload);
-        if (res.sendStatus && res.sendStatus.status !== 'placed') {
-          errors.push(`Stop Loss rechazado por Kraken: ${res.sendStatus.status}`);
+        if (!res?.sendStatus || (res.sendStatus.status !== 'placed' && res.sendStatus.status !== 'filled')) {
+          errors.push(`Stop Loss rechazado o no confirmado por Kraken: ${res?.sendStatus?.status || 'SIN_RESPUESTA'}`);
         } else {
-          slOrderId = res.sendStatus?.order_id || slClientOid;
+          slOrderId = res.sendStatus.order_id || slClientOid;
         }
       } catch (err: any) {
         errors.push(`Fallo al enviar Stop Loss: ${err.message || err}`);
       }
     }
 
-    // 2. Colocar orden Take Profit en Kraken Futures
-    if (request.takeProfit && request.takeProfit > 0) {
+    // 2. Colocar orden Take Profit pasivo Post-Only reduce-only (Maker 0.02%) en Kraken Futures
+    if (snappedTakeProfit > 0) {
       try {
-        const tpPayload = {
-          orderType: 'take_profit',
-          symbol: mappedSymbol,
-          side: oppositeSide,
-          size: contractCount,
-          stopPrice: request.takeProfit,
-          reduceOnly: true,
-          triggerSignal: 'mark',
-          cliOrdId: tpClientOid
-        };
-        console.log(`[KrakenFuturesBroker] [REAL] Enviando Take Profit reduce-only a Kraken Futures:`, JSON.stringify(tpPayload));
+        const tpPayload: Record<string, any> =
+          tpOrderType === 'LIMIT_POST_ONLY'
+            ? {
+                orderType: 'post',
+                symbol: mappedSymbol,
+                side: oppositeSide,
+                size: realContractCount,
+                limitPrice: snappedTakeProfit,
+                reduceOnly: request.tpReduceOnly ?? true,
+                cliOrdId: tpClientOid
+              }
+            : {
+                orderType: 'take_profit',
+                symbol: mappedSymbol,
+                side: oppositeSide,
+                size: realContractCount,
+                stopPrice: snappedTakeProfit,
+                reduceOnly: request.tpReduceOnly ?? true,
+                triggerSignal: 'mark',
+                cliOrdId: tpClientOid
+              };
+        console.log(`[KrakenFuturesBroker] [REAL] Enviando Take Profit ${tpOrderType} reduce-only a Kraken Futures:`, JSON.stringify(tpPayload));
         const res = await this.sendSignedRequest('POST', '/sendorder', tpPayload);
-        if (res.sendStatus && res.sendStatus.status !== 'placed') {
-          errors.push(`Take Profit rechazado por Kraken: ${res.sendStatus.status}`);
+        if (!res?.sendStatus || (res.sendStatus.status !== 'placed' && res.sendStatus.status !== 'filled')) {
+          errors.push(`Take Profit rechazado o no confirmado por Kraken: ${res?.sendStatus?.status || 'SIN_RESPUESTA'}`);
         } else {
-          tpOrderId = res.sendStatus?.order_id || tpClientOid;
+          tpOrderId = res.sendStatus.order_id || tpClientOid;
         }
       } catch (err: any) {
         errors.push(`Fallo al enviar Take Profit: ${err.message || err}`);
@@ -1332,6 +1930,9 @@ export class KrakenFuturesBroker extends BaseBroker {
       status,
       slOrderId,
       tpOrderId,
+      slOrderType,
+      tpOrderType,
+      slLimitPrice,
       error: errors.length > 0 ? errors.join('; ') : undefined
     };
   }

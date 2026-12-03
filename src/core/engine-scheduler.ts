@@ -21,11 +21,15 @@ import { IExchangeBroker } from '../execution/brokers/types.ts';
 import { BrokerFactory } from '../execution/brokers/broker-factory.ts';
 import { ReconciliationEngine } from '../execution/reconciliation-engine.ts';
 import { PositionProtectionManager } from '../execution/protection/position-protection-manager.ts';
+import { CooldownManager } from '../execution/cooldown-manager.ts';
+import { FlipGuard } from '../execution/flip-guard.ts';
+import { ExperimentCohortManager } from './experiment-cohort-manager.ts';
 import { MarketDataFactory } from '../providers/market-data-factory.ts';
 import { RiskManagerAnalystOutput } from '../agents/risk/types.ts';
 import { MarketStateSnapshot } from '../types.ts';
 import { db } from '../db/index.ts';
-import { auditLogs } from '../db/schema.ts';
+import { auditLogs, positions, trades } from '../db/schema.ts';
+import { and, eq } from 'drizzle-orm';
 
 export type EngineLifecycleState =
   | 'STOPPED'
@@ -111,6 +115,9 @@ export class EngineScheduler {
       lastCycleError: this.lastCycleError,
       totalCycles: this.totalCycles,
       totalDispatches: this.totalDispatches,
+      experimentPhase: 'ATLAS — EXPERIMENTO COOLDOWN 15M',
+      activeCohortId: ExperimentCohortManager.getActiveCohortId(),
+      cooldown: CooldownManager.getInstance().getCooldownStatus(this.broker?.exchangeId || activeExchange, this.symbol),
       registeredAgents: [
         'TechnicalAnalyst',
         'OrderFlow',
@@ -204,6 +211,9 @@ export class EngineScheduler {
 
       // 3. Hidratación de protecciones unificadas de posiciones (SL/TP) desde DB
       await PositionProtectionManager.getInstance().hydrateFromDb();
+
+      // 4. Hidratación de estado de cooldown obligatorio de 15 minutos desde PostgreSQL
+      await CooldownManager.getInstance().hydrateFromDb();
 
       // Transición a READY y luego TRADING
       this.state = 'READY';
@@ -326,8 +336,91 @@ export class EngineScheduler {
           // Validar el estado de protección oficial
           const protection = await protectionManager.validatePositionProtection(this.symbol, this.broker);
 
+          // Evaluación P3 del Ladder de Parciales, Breakeven + Fees, Chandelier Trailing y Time-Stop 90m
+          const prevSnap = this.blackboard.getSnapshot(this.symbol, this.timeframe);
+          const currentAtr = prevSnap.assessments['TechnicalAnalyst']?.value?.data?.indicadores?.atr;
+          const ladder = protectionManager.evaluateLadderStep(
+            this.symbol,
+            marketTick.price,
+            Date.now(),
+            currentAtr,
+            currentPos.size
+          );
+
+          let positionClosedByLadder = false;
+          if (ladder.action === 'TIME_STOP_90M') {
+            console.warn(`[EngineScheduler] [P3 TIME-STOP 90M] ${ladder.reason}. Intentando cierre Maker Post-Only...`);
+            const closeSide = currentPos.holdSide?.toLowerCase() === 'short' ? 'BUY' : 'SELL';
+            const absSize = Math.abs(currentPos.size);
+            const isBaseUnits = absSize > 0 && absSize < 1;
+            const makerCloseRes = await this.broker.executeOrder({
+              simbolo: this.symbol,
+              temporalidad: this.timeframe,
+              lado: closeSide,
+              tipo: 'LIMIT',
+              precioLimite: marketTick.price,
+              postOnly: true,
+              reduceOnly: true,
+              executionMode: 'MAKER',
+              tamano: absSize,
+              tamanoEnBase: isBaseUnits,
+              closeReason: 'TIME_STOP_90M',
+              clientOid: `timestop_${cycleId}`,
+              timestamp: Date.now(),
+            });
+            if (!makerCloseRes.exitoso) {
+              console.warn(`[EngineScheduler] [P3 TIME-STOP 90M] Cierre Maker no ejecutado (${makerCloseRes.error || 'TIMEOUT'}). Cerrando a mercado...`);
+              await this.broker.closePosition(this.symbol);
+            }
+            await protectionManager.onPositionClosed(this.symbol, this.broker, true);
+            await CooldownManager.getInstance().recordFullClosure({
+              exchange: this.broker.exchangeId || 'kraken',
+              symbol: this.symbol,
+              closeReason: 'TIME_STOP_90M',
+              closedAt: Date.now()
+            });
+            await this.logCycle('WARN', `[P3 TIME-STOP 90M] ${ladder.reason} Cooldown 15m iniciado.`);
+            positionClosedByLadder = true;
+          } else if (ladder.action === 'PARTIAL_1R' || ladder.action === 'PARTIAL_2R') {
+            const partialSize = ladder.partialContracts ?? 0;
+            if (partialSize > 0) {
+              const closeSide = currentPos.holdSide?.toLowerCase() === 'short' ? 'BUY' : 'SELL';
+              const isBaseUnits = Math.abs(currentPos.size) > 0 && Math.abs(currentPos.size) < 1;
+              const partialRes = await this.broker.executeOrder({
+                simbolo: this.symbol,
+                temporalidad: this.timeframe,
+                lado: closeSide,
+                tipo: 'LIMIT',
+                precioLimite: marketTick.price,
+                postOnly: true,
+                reduceOnly: true,
+                executionMode: 'MAKER',
+                tamano: partialSize,
+                tamanoEnBase: isBaseUnits,
+                closeReason: 'PARTIAL_CLOSE',
+                clientOid: `ladder_${ladder.action.toLowerCase()}_${cycleId}`,
+                timestamp: Date.now(),
+              });
+              if (partialRes.exitoso && ladder.newStopLoss) {
+                const remContracts = isBaseUnits
+                  ? Math.max(0.0001, Number((Math.abs(currentPos.size) - partialSize).toFixed(4)))
+                  : Math.max(1, currentPos.size - partialSize);
+                await protectionManager.updateStopLoss(this.symbol, ladder.newStopLoss, ladder.stage, remContracts);
+                await this.logCycle('INFO', `[P3 LADDER ${ladder.action}] ${ladder.reason}`);
+              }
+            } else if (ladder.newStopLoss) {
+              await protectionManager.updateStopLoss(this.symbol, ladder.newStopLoss, ladder.stage);
+              await this.logCycle('INFO', `[P3 LADDER ${ladder.action}] ${ladder.reason}`);
+            }
+          } else if (ladder.action === 'CHANDELIER_TRAIL' && ladder.newStopLoss) {
+            await protectionManager.updateStopLoss(this.symbol, ladder.newStopLoss, ladder.stage);
+            console.log(`[EngineScheduler] [P3 CHANDELIER] ${ladder.reason}`);
+          }
+
           // Verificar si el precio de mercado ha alcanzado el Stop Loss o Take Profit oficial de ATR
-          const triggerCheck = protectionManager.checkTrigger(this.symbol, marketTick.price);
+          const triggerCheck = positionClosedByLadder
+            ? { triggered: false }
+            : protectionManager.checkTrigger(this.symbol, marketTick.price);
 
           if (triggerCheck.triggered && triggerCheck.reason) {
             const isTP = triggerCheck.reason === 'TAKE_PROFIT';
@@ -340,18 +433,134 @@ export class EngineScheduler {
 
             await this.broker.closePosition(this.symbol);
             await protectionManager.onPositionClosed(this.symbol, this.broker);
+            await CooldownManager.getInstance().recordFullClosure({
+              exchange: this.broker.exchangeId || 'kraken',
+              symbol: this.symbol,
+              closeReason: triggerCheck.reason,
+              closedAt: Date.now()
+            });
 
             await this.logCycle(
               logType,
-              `${prefix} Posición en ${this.symbol} cerrada a $${triggerCheck.executedPrice} USD (Nivel ATR: $${triggerCheck.targetPrice} USD).`
+              `${prefix} Posición en ${this.symbol} cerrada a $${triggerCheck.executedPrice} USD (Nivel ATR: $${triggerCheck.targetPrice} USD). Cooldown obligatorio de 15m activado.`
             );
+          }
+        } else {
+          // El exchange confirma que no hay posición abierta (FLAT).
+          // Si PositionProtectionManager conserva un registro en memoria (ej. SL o TP ejecutado directamente en el exchange),
+          // purgarlo y reconciliar cualquier posición/trade OPEN en PostgreSQL para evitar bloqueos UNPROTECTED falsos.
+          const protectionManager = PositionProtectionManager.getInstance();
+          const staleProtection = protectionManager.getProtection(this.symbol);
+          const exchangeId = this.broker.exchangeId || 'kraken';
+
+          if (staleProtection) {
+            console.warn(
+              `[EngineScheduler] [EXTERNAL EXCHANGE CLOSURE] Posición ${this.symbol} cerrada en ${exchangeId} (SL/TP ejecutado en exchange). Purgando protección residual y reconciliando DB...`
+            );
+            await protectionManager.onPositionClosed(this.symbol, this.broker, true);
+          }
+
+          try {
+            const openDbPositions = await db
+              .select()
+              .from(positions)
+              .where(
+                and(
+                  eq(positions.symbol, this.symbol),
+                  eq(positions.exchange, exchangeId),
+                  eq(positions.status, 'OPEN')
+                )
+              );
+
+            if (openDbPositions.length > 0) {
+              const activeCohortId = ExperimentCohortManager.getActiveCohortId();
+              for (const openPos of openDbPositions) {
+                const entryPx = Number(openPos.entryPrice || 0);
+                const qty = Number(openPos.quantity || 0);
+                const exitPx = marketTick.price;
+                const isLong = String(openPos.side || '').toUpperCase() === 'LONG';
+                const grossPnl = entryPx > 0 && qty > 0
+                  ? Number(((isLong ? exitPx - entryPx : entryPx - exitPx) * qty).toFixed(4))
+                  : 0;
+                const nominal = qty * exitPx;
+                const fee = Number((nominal * 0.0005).toFixed(4));
+                const netPnl = Number((grossPnl - fee).toFixed(4));
+
+                let closeReason = 'EXTERNAL_EXCHANGE_CLOSE';
+                if (staleProtection) {
+                  if (isLong) {
+                    closeReason = exitPx >= (staleProtection.takeProfit || Infinity) * 0.998 ? 'TAKE_PROFIT' : 'STOP_LOSS';
+                  } else {
+                    closeReason = exitPx <= (staleProtection.takeProfit || 0) * 1.002 ? 'TAKE_PROFIT' : 'STOP_LOSS';
+                  }
+                }
+
+                await db.transaction(async (tx) => {
+                  await tx
+                    .update(positions)
+                    .set({
+                      status: 'CLOSED',
+                      exitPrice: exitPx.toString(),
+                      realizedPnl: (Number(openPos.realizedPnl || 0) + netPnl).toFixed(4),
+                      closeReason,
+                      closedAt: new Date(),
+                      updatedAt: new Date()
+                    })
+                    .where(eq(positions.id, openPos.id));
+
+                  await tx
+                    .update(trades)
+                    .set({
+                      status: 'CLOSED',
+                      exitPrice: exitPx.toString(),
+                      grossPnl: grossPnl.toString(),
+                      fee: fee.toString(),
+                      netPnl: netPnl.toString(),
+                      pnl: netPnl.toString(),
+                      closeReason,
+                      exitTime: new Date()
+                    })
+                    .where(and(eq(trades.positionId, openPos.id), eq(trades.status, 'OPEN')));
+
+                  await ExperimentCohortManager.recordTradeCloseTx(tx, {
+                    cohortId: activeCohortId,
+                    netPnlUsd: netPnl,
+                    nominalUsd: nominal,
+                    feeUsd: fee
+                  });
+                });
+
+                await CooldownManager.getInstance().recordFullClosure({
+                  exchange: exchangeId,
+                  symbol: this.symbol,
+                  positionId: openPos.id,
+                  closeReason,
+                  closedAt: Date.now()
+                });
+
+                await this.logCycle(
+                  'INFO',
+                  `[RECONCILIACIÓN AUTOMÁTICA] Posición #${openPos.id} (${openPos.side}) cerrada en ${exchangeId} (${closeReason} @ ~$${exitPx}). Protección limpiada y cohorte actualizada.`
+                );
+              }
+            } else if (staleProtection) {
+              await CooldownManager.getInstance().recordFullClosure({
+                exchange: exchangeId,
+                symbol: this.symbol,
+                positionId: typeof staleProtection.positionId === 'number' ? staleProtection.positionId : null,
+                closeReason: 'EXTERNAL_EXCHANGE_CLOSE',
+                closedAt: Date.now()
+              });
+            }
+          } catch (dbSyncErr: any) {
+            console.warn(`[EngineScheduler] Aviso al reconciliar cierre externo en DB: ${dbSyncErr.message || dbSyncErr}`);
           }
         }
       } catch (posCheckErr: any) {
         console.warn(`[EngineScheduler] Aviso en monitor unificado de protección: ${posCheckErr.message || posCheckErr}`);
       }
 
-      // 1. Ejecutar el pipeline real de agentes
+      // 1. Ejecutar el pipeline real de agentes (NUNCA se detiene durante el cooldown)
       await this.orchestrator.triggerWorkflow(this.symbol, this.timeframe, marketTick, cycleId);
 
       // 2. Leer el resultado del RiskManager desde el Blackboard
@@ -366,21 +575,57 @@ export class EngineScheduler {
       }
 
       const riskOutput = riskAssessment.value.data as RiskManagerAnalystOutput;
+      const exchangeId = this.broker?.exchangeId || 'kraken';
+      const cooldownStatus = CooldownManager.getInstance().getCooldownStatus(exchangeId, this.symbol);
+      const supervisorSlot = snapshot.assessments['Supervisor'];
+      const agentSignalsSummary = Object.fromEntries(
+        Object.entries(snapshot.assessments).map(([k, v]) => [
+          k,
+          v?.value ? { score: v.value.score, confidence: v.value.confidence } : null
+        ])
+      );
 
-      // 3. Despachar SOLO si el firewall de riesgo lo autoriza.
+      // P1 — Gate anti-flip: alimentar el histórico de score del Supervisor (por vela de 15m)
+      // que el FlipGuard usa para exigir 2 cierres consecutivos en sentido opuesto.
+      if (supervisorSlot?.value?.score !== undefined) {
+        FlipGuard.getInstance().recordScore(this.symbol, supervisorSlot.value.score, Date.now());
+      }
+
+      // 3. Despachar SOLO si el firewall de riesgo lo autoriza (OrderRouter aplicará cooldown e idempotencia).
       if (riskOutput.safe_to_operate) {
         const resultado = await this.orderRouter.dispatchOrder(riskOutput, 10, cycleId);
-        this.totalDispatches += 1;
+        if (
+          resultado.error !== 'COOLDOWN_ACTIVE' &&
+          resultado.error !== 'STALE_PRE_COOLDOWN_SIGNAL' &&
+          resultado.error !== 'FLIP_GUARD_BLOCKED'
+        ) {
+          this.totalDispatches += 1;
+        }
         await this.logCycle(
           resultado.exitoso ? 'INFO' : 'WARN',
-          `Despacho de orden ${resultado.exitoso ? 'EXITOSO' : 'RECHAZADO/FALLIDO'}: ${resultado.mensajeRespuesta}`,
-          { resultado, riskOutput }
+          `[ATLAS — EXPERIMENTO COOLDOWN 15M] Despacho ${resultado.exitoso ? 'EXITOSO' : 'BLOQUEADO/RECHAZADO'}: ${resultado.mensajeRespuesta}`,
+          {
+            experimentPhase: 'ATLAS — EXPERIMENTO COOLDOWN 15M',
+            resultado,
+            riskOutput,
+            supervisorDecision: supervisorSlot?.value?.data?.final_decision || null,
+            supervisorScore: supervisorSlot?.value?.score ?? null,
+            agentSignals: agentSignalsSummary,
+            cooldownStatus,
+          }
         );
       } else {
         await this.logCycle(
           'DEBUG',
-          `RiskManager bloqueó la operación: ${riskOutput.rejection_reason || 'sin razón especificada'}.`,
-          { riskOutput }
+          `[ATLAS — EXPERIMENTO COOLDOWN 15M] RiskManager bloqueó la operación: ${riskOutput.rejection_reason || 'sin razón especificada'}.`,
+          {
+            experimentPhase: 'ATLAS — EXPERIMENTO COOLDOWN 15M',
+            riskOutput,
+            supervisorDecision: supervisorSlot?.value?.data?.final_decision || null,
+            supervisorScore: supervisorSlot?.value?.score ?? null,
+            agentSignals: agentSignalsSummary,
+            cooldownStatus,
+          }
         );
       }
 

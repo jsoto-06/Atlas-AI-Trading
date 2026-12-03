@@ -15,6 +15,8 @@ import {
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { AgentName, AgentAssessment, MarketDirection, ApiConfigState } from './types.ts';
+import { ExchangePositionCard, ActivePositionView } from './frontend/components/ExchangePositionCard.tsx';
+import { computeExchangePositionMetrics } from './frontend/utils/position-metrics.ts';
 
 // ----------------------------------------------------------------------------
 // Types & Initial Simulation Data
@@ -130,20 +132,7 @@ export default function App() {
   }, [price]);
 
   // Active Position
-  const [activePosition, setActivePosition] = useState<{
-    symbol: string;
-    side: 'LONG' | 'SHORT';
-    entryPrice: number;
-    currentPrice: number;
-    quantity: number;
-    leverage: number;
-    pnl: number;
-    pnlPercentage: number;
-    stopLoss: number;
-    takeProfit: number;
-    protectionStatus?: 'PROTECTED' | 'PARTIALLY_PROTECTED' | 'UNPROTECTED' | 'UNKNOWN' | string;
-    protectionMethod?: string;
-  } | null>(null);
+  const [activePosition, setActivePosition] = useState<ActivePositionView | null>(null);
 
   // Orders History from Postgres DB
   const [ordersHistory, setOrdersHistory] = useState<Array<{
@@ -390,27 +379,48 @@ export default function App() {
           const offset = priceRef.current * 0.02;
           setActivePosition(prev => {
             const curPrice = priceRef.current > 0 ? priceRef.current : p.entryPrice;
-            const diff = curPrice - p.entryPrice;
-            const mult = p.side === 'LONG' ? 1 : -1;
             const lev = p.leverage || 10;
-            const calcPnl = Number((diff * p.quantity * mult).toFixed(2));
-            const calcPnlPct = p.entryPrice > 0 ? Number(((diff / p.entryPrice) * 100 * lev * mult).toFixed(2)) : 0;
+            const stopLoss = p.stopLoss ?? prev?.stopLoss ?? (p.side === 'LONG' ? p.entryPrice - offset : p.entryPrice + offset);
+            const takeProfit = p.takeProfit ?? prev?.takeProfit ?? (p.side === 'LONG' ? p.entryPrice + offset * 2.2 : p.entryPrice - offset * 2.2);
+            const exchangeName = p.exchange || data.exchange;
+            const metrics = computeExchangePositionMetrics({
+              exchange: exchangeName,
+              side: p.side,
+              rawSize: p.quantity,
+              entryPrice: p.entryPrice,
+              currentPrice: curPrice,
+              leverage: lev,
+              stopLoss,
+              takeProfit,
+              sizeUnit: p.sizeUnit,
+              contracts: p.contracts ?? null,
+              notionalUsd: p.notionalUsd ?? null,
+              marginUsd: p.marginUsd ?? null,
+              unrealizedPnl: p.unrealizedPnl ?? null
+            });
 
             return {
               symbol: p.symbol,
+              exchange: exchangeName,
               side: p.side,
               entryPrice: p.entryPrice,
               currentPrice: curPrice,
-              quantity: p.quantity,
+              quantity: metrics.baseQty,
+              contracts: metrics.contracts,
+              notionalUsd: metrics.notionalUsd,
+              marginUsd: metrics.marginUsd,
+              sizeUnit: 'BASE',
               leverage: lev,
-              pnl: calcPnl,
-              pnlPercentage: calcPnlPct,
-              stopLoss: p.stopLoss ?? prev?.stopLoss ?? (p.side === 'LONG' ? p.entryPrice - offset : p.entryPrice + offset),
-              takeProfit: p.takeProfit ?? prev?.takeProfit ?? (p.side === 'LONG' ? p.entryPrice + offset * 2.2 : p.entryPrice - offset * 2.2),
+              pnl: metrics.pnlUsd,
+              pnlPercentage: metrics.roePct,
+              stopLoss,
+              takeProfit,
               protectionStatus: p.protectionStatus || 'UNPROTECTED',
               protectionMethod: p.protectionMethod || 'ATR_DYNAMIC'
             };
           });
+        } else {
+          setActivePosition(null);
         }
       }
     } catch (err) {
@@ -841,8 +851,19 @@ export default function App() {
     Notification: 0.0
   });
 
-  // Helper para obtener precio en tiempo real
+  // Helper para obtener precio en tiempo real desde el backend del broker activo (evita bloqueo CORS de Kraken)
   const fetchRealPrice = async (currentSymbol: string): Promise<number | null> => {
+    try {
+      const localRes = await fetch(`/api/v1/telemetry/ticker?symbol=${encodeURIComponent(currentSymbol)}`);
+      if (localRes.ok) {
+        const localData = await localRes.json();
+        const p = parseFloat(localData?.price);
+        if (!isNaN(p) && p > 0) return p;
+      }
+    } catch {
+      // Fallback a endpoints públicos si el proxy local no responde
+    }
+
     try {
       if (apiConfig.activeExchange === 'kraken') {
         const krakenSymbol = currentSymbol.includes('BTC') ? 'PF_XBTUSD' : currentSymbol.includes('ETH') ? 'PF_ETHUSD' : 'PF_SOLUSD';
@@ -961,24 +982,33 @@ export default function App() {
   useEffect(() => {
     if (!activePosition || !price || price <= 0 || !activePosition.entryPrice) return;
 
-    const diff = price - activePosition.entryPrice;
-    const mult = activePosition.side === 'LONG' ? 1 : -1;
-    const lev = activePosition.leverage || 10;
-    const calcPnl = Number((diff * activePosition.quantity * mult).toFixed(2));
-    const calcPnlPct = Number(((diff / activePosition.entryPrice) * 100 * lev * mult).toFixed(2));
+    const metrics = computeExchangePositionMetrics({
+      exchange: activePosition.exchange,
+      side: activePosition.side,
+      rawSize: activePosition.quantity,
+      entryPrice: activePosition.entryPrice,
+      currentPrice: price,
+      leverage: activePosition.leverage || 10,
+      stopLoss: activePosition.stopLoss,
+      takeProfit: activePosition.takeProfit,
+      sizeUnit: activePosition.sizeUnit,
+      contracts: activePosition.contracts ?? null,
+      notionalUsd: activePosition.notionalUsd ?? null,
+      marginUsd: activePosition.marginUsd ?? null
+    });
 
     // Actualización de PnL visual en tiempo real.
     // Los cierres y ejecuciones de SL/TP son gestionados autoritativamente por el backend y los brokers.
     setActivePosition(prev => {
       if (!prev) return null;
-      if (prev.currentPrice === price && prev.pnl === calcPnl && prev.pnlPercentage === calcPnlPct) {
+      if (prev.currentPrice === price && prev.pnl === metrics.pnlUsd && prev.pnlPercentage === metrics.roePct) {
         return prev;
       }
       return {
         ...prev,
         currentPrice: price,
-        pnl: calcPnl,
-        pnlPercentage: calcPnlPct
+        pnl: metrics.pnlUsd,
+        pnlPercentage: metrics.roePct
       };
     });
   }, [price]);
@@ -1886,55 +1916,15 @@ export default function App() {
           </div>
         </div>
 
-        {/* KPI 3: Active Position Status */}
-        <div className={`p-3.5 rounded-xl border transition-all ${
-          isDark ? 'bg-[#0c0f1e] border-[#18203c]' : 'bg-white border-slate-200 shadow-sm'
-        }`}>
-          <div className="flex items-center justify-between mb-1">
-            <span className="text-[10px] font-mono uppercase tracking-wider text-slate-400 font-bold">
-              POSICIÓN ACTIVA
-            </span>
-            {activePosition && (
-              <div className="flex items-center gap-1">
-                <span className={`text-[9px] font-mono font-bold px-1.5 py-0.5 rounded ${
-                  activePosition.side === 'LONG' ? 'bg-emerald-500/20 text-emerald-400' : 'bg-rose-500/20 text-rose-400'
-                }`}>
-                  {activePosition.side} {activePosition.leverage}x
-                </span>
-                {activePosition.protectionStatus && (
-                  <span className={`text-[8px] font-mono font-bold px-1.5 py-0.5 rounded ${
-                    activePosition.protectionStatus === 'PROTECTED'
-                      ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30'
-                      : activePosition.protectionStatus === 'PARTIALLY_PROTECTED'
-                        ? 'bg-amber-500/20 text-amber-400 border border-amber-500/30'
-                        : 'bg-rose-500/20 text-rose-400 border border-rose-500/30'
-                  }`}>
-                    {activePosition.protectionStatus}
-                  </span>
-                )}
-              </div>
-            )}
-          </div>
-          {activePosition ? (
-            <div>
-              <div className="flex items-baseline justify-between font-mono">
-                <span className="text-sm font-bold">{activePosition.quantity} {symbol.split('/')[0]}</span>
-                <span className={`text-xs font-bold ${activePosition.pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                  {activePosition.pnl >= 0 ? '+' : '-'}${Math.abs(activePosition.pnl).toFixed(2)} ({activePosition.pnlPercentage >= 0 ? '+' : ''}{activePosition.pnlPercentage.toFixed(2)}%)
-                </span>
-              </div>
-              <p className="text-[9px] font-mono text-slate-400 mt-1 flex justify-between">
-                <span>Entrada: ${activePosition.entryPrice}</span>
-                <span>SL: ${activePosition.stopLoss}</span>
-              </p>
-            </div>
-          ) : (
-            <div className="flex flex-col justify-center h-[38px]">
-              <span className="text-xs text-slate-400 font-mono">Sin posiciones abiertas</span>
-              <span className="text-[9px] text-slate-500 font-mono">Margen libre disponible: 100%</span>
-            </div>
-          )}
-        </div>
+        {/* KPI 3: Active Position Status (Exchange Style) */}
+        <ExchangePositionCard
+          position={activePosition}
+          symbol={symbol}
+          currentPrice={price}
+          brokerDisplayName={currentBrokerDisplayName}
+          isDark={isDark}
+          variant="compact"
+        />
 
         {/* KPI 4: Market Regime & HMM */}
         <div className={`p-3.5 rounded-xl border transition-all ${
@@ -2246,81 +2236,16 @@ export default function App() {
               {/* Left Column: Live Book & Position Manager (7 Cols) */}
               <div className="lg:col-span-7 space-y-6">
                 
-                {/* Active Position Card */}
-                <div className={`p-5 rounded-2xl border transition-all ${
-                  isDark ? 'bg-[#0c0e18] border-[#181c30]' : 'bg-white border-slate-200 shadow-sm'
-                }`}>
-                  <div className="flex items-center justify-between pb-3 mb-4 border-b border-inherit">
-                    <div className="flex items-center gap-2">
-                      <Wallet className="w-4 h-4 text-indigo-400" />
-                      <h3 className="font-display font-bold text-sm tracking-wide uppercase">
-                        Posición Activa en Mercado
-                      </h3>
-                      <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-indigo-500/10 text-indigo-400 font-bold">
-                        {currentBrokerDisplayName}
-                      </span>
-                    </div>
-                    {activePosition && (
-                      <span className={`text-xs font-mono font-bold px-2 py-0.5 rounded ${
-                        activePosition.side === 'LONG' ? 'bg-emerald-500/20 text-emerald-400' : 'bg-rose-500/20 text-rose-400'
-                      }`}>
-                        {activePosition.side} {activePosition.leverage}x
-                      </span>
-                    )}
-                  </div>
-
-                  {activePosition ? (
-                    <div className="space-y-4">
-                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 font-mono">
-                        <div className={`p-3 rounded-xl border ${isDark ? 'bg-[#070914] border-[#18203c]' : 'bg-slate-50 border-slate-200'}`}>
-                          <span className="text-[10px] text-slate-400 block">CANTIDAD</span>
-                          <span className="text-sm font-bold">{activePosition.quantity} {symbol.split('/')[0]}</span>
-                        </div>
-                        <div className={`p-3 rounded-xl border ${isDark ? 'bg-[#070914] border-[#18203c]' : 'bg-slate-50 border-slate-200'}`}>
-                          <span className="text-[10px] text-slate-400 block">PRECIO ENTRADA</span>
-                          <span className="text-sm font-bold">${activePosition.entryPrice}</span>
-                        </div>
-                        <div className={`p-3 rounded-xl border ${isDark ? 'bg-[#070914] border-[#18203c]' : 'bg-slate-50 border-slate-200'}`}>
-                          <span className="text-[10px] text-slate-400 block">PRECIO ACTUAL</span>
-                          <span className="text-sm font-bold">${price}</span>
-                        </div>
-                        <div className={`p-3 rounded-xl border ${isDark ? 'bg-[#070914] border-[#18203c]' : 'bg-slate-50 border-slate-200'}`}>
-                          <span className="text-[10px] text-slate-400 block">PNL NO REALIZADO</span>
-                          <span className={`text-sm font-bold ${activePosition.pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                            {activePosition.pnl >= 0 ? '+' : '-'}${Math.abs(activePosition.pnl).toFixed(2)} ({activePosition.pnlPercentage >= 0 ? '+' : ''}{activePosition.pnlPercentage.toFixed(2)}%)
-                          </span>
-                        </div>
-                      </div>
-
-                      <div className="flex items-center justify-between pt-2">
-                        <div className="text-xs font-mono text-slate-400 flex items-center gap-2">
-                          <span>SL: ${activePosition.stopLoss}</span> • <span>TP: ${activePosition.takeProfit}</span>
-                          {activePosition.protectionStatus && (
-                            <span className={`text-[9px] font-mono font-bold px-1.5 py-0.5 rounded ${
-                              activePosition.protectionStatus === 'PROTECTED'
-                                ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30'
-                                : activePosition.protectionStatus === 'PARTIALLY_PROTECTED'
-                                  ? 'bg-amber-500/20 text-amber-400 border border-amber-500/30'
-                                  : 'bg-rose-500/20 text-rose-400 border border-rose-500/30'
-                            }`}>
-                              {activePosition.protectionStatus}
-                            </span>
-                          )}
-                        </div>
-                        <button
-                          onClick={handleClosePosition}
-                          className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold font-mono tracking-wider transition-all shadow-md"
-                        >
-                          CERRAR A MERCADO
-                        </button>
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="py-8 text-center text-xs font-mono text-slate-400">
-                      No hay posiciones abiertas actualmente en el mercado. Usa la consola de la derecha para despachar órdenes manuales o automáticas.
-                    </div>
-                  )}
-                </div>
+                {/* Active Position Card (Exchange Style) */}
+                <ExchangePositionCard
+                  position={activePosition}
+                  symbol={symbol}
+                  currentPrice={price}
+                  brokerDisplayName={currentBrokerDisplayName}
+                  isDark={isDark}
+                  variant="expanded"
+                  onClosePosition={handleClosePosition}
+                />
 
                 {/* Simulated Order Book / Depth View */}
                 <div className={`p-5 rounded-2xl border transition-all ${

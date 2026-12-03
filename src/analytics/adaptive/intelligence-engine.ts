@@ -301,35 +301,20 @@ export class AdaptiveIntelligenceEngine {
       }
 
       // 2. Persistir permanentemente de forma centralizada en la configuración global de riesgo (settings)
-      const globalSettings = await db
-        .select()
-        .from(settings)
-        .where(eq(settings.key, 'global_risk_limits'))
-        .limit(1);
-
-      if (globalSettings && globalSettings.length > 0) {
-        const currentVal = globalSettings[0].value as Record<string, any>;
-        const newVal = {
-          ...currentVal,
-          kellyFraction: proposal.adjusted_kelly_fraction,
-          minConfidenceThreshold: proposal.min_confidence_threshold,
-          weights: proposal.weights,
-          atrMultipliers: proposal.atr_multipliers,
-          suspensionFlag: proposal.suspension_flag,
-          marketRegime: proposal.market_regime,
-          lastTuningTimestamp: proposal.timestamp
-        };
-
-        await db
-          .update(settings)
-          .set({
-            value: newVal,
-            updatedAt: new Date()
-          })
-          .where(eq(settings.id, globalSettings[0].id));
-        
-        console.log(`[AdaptiveIntelligenceEngine] DB settings actualizada: 'global_risk_limits' sincronizada.`);
-      }
+      const { loadUnifiedRiskSettings, syncRiskLimitSettings } = await import('../../core/risk-settings.ts');
+      const unified = await loadUnifiedRiskSettings();
+      const newVal = {
+        ...unified.rawSettings,
+        kellyFraction: proposal.adjusted_kelly_fraction,
+        minConfidenceThreshold: proposal.min_confidence_threshold,
+        weights: proposal.weights,
+        atrMultipliers: proposal.atr_multipliers,
+        suspensionFlag: proposal.suspension_flag,
+        marketRegime: proposal.market_regime,
+        lastTuningTimestamp: proposal.timestamp
+      };
+      await syncRiskLimitSettings(unified.userId || 1, newVal);
+      console.log(`[AdaptiveIntelligenceEngine] DB settings actualizada: 'global_risk_limits' sincronizada.`);
 
       // 3. Insertar registro auditado formal
       await db.insert(auditLogs).values({

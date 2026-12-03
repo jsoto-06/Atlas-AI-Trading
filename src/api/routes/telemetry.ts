@@ -11,8 +11,12 @@ import { settings, learningPerformance, trades, auditLogs, orders } from '../../
 
 import { Blackboard } from '../../core/blackboard.ts';
 import { MetricsCalculator } from '../../analytics/metrics-calculator.ts';
-import { eq, desc } from 'drizzle-orm';
+import { eq, desc, and } from 'drizzle-orm';
 import { BrokerFactory } from '../../execution/brokers/broker-factory.ts';
+import { ExperimentCohortManager } from '../../core/experiment-cohort-manager.ts';
+import { PaperAccountLedger } from '../../execution/paper-account-ledger.ts';
+import { ReconciliationEngine } from '../../execution/reconciliation-engine.ts';
+import { loadUnifiedRiskSettings } from '../../core/risk-settings.ts';
 
 /**
  * Plugin de rutas Fastify para Telemetría y Conciliación de Estados (solo lectura GET).
@@ -108,7 +112,9 @@ export const telemetryRoutes: FastifyPluginAsync = async (fastify: FastifyInstan
     }
   }, async (request, reply) => {
     try {
-      const report = await calculator.generateReport();
+      const qCohort = (request.query as any)?.cohort as string | undefined;
+      const cohort = qCohort || ExperimentCohortManager.getActiveCohortId();
+      const report = await calculator.generateReport(undefined, cohort);
       return report;
     } catch (error: any) {
       fastify.log.error(`Error en GET /telemetry/performance: ${error.message}`);
@@ -148,14 +154,9 @@ export const telemetryRoutes: FastifyPluginAsync = async (fastify: FastifyInstan
     }
   }, async (request, reply) => {
     try {
-      const globalSettings = await db
-        .select()
-        .from(settings)
-        .where(eq(settings.key, 'global_risk_limits'))
-        .limit(1);
-
-      if (globalSettings && globalSettings.length > 0) {
-        const val = globalSettings[0].value as any;
+      const unified = await loadUnifiedRiskSettings();
+      const val = unified.rawSettings;
+      if (Object.keys(val).length > 0) {
         return {
           timestamp: val.lastTuningTimestamp || Date.now(),
           market_regime: val.marketRegime || 'MEAN_REVERTING',
@@ -496,6 +497,8 @@ export const telemetryRoutes: FastifyPluginAsync = async (fastify: FastifyInstan
             demo: { type: 'number' },
             real: { type: 'number' },
             activeMode: { type: 'string' },
+            ledger: { type: ['object', 'null'], additionalProperties: true },
+            capitalIntegrity: { type: ['object', 'null'], additionalProperties: true },
             position: {
               type: ['object', 'null'],
               properties: {
@@ -562,13 +565,28 @@ export const telemetryRoutes: FastifyPluginAsync = async (fastify: FastifyInstan
           const side = pos.holdSide
             ? (pos.holdSide.toLowerCase() === 'short' ? 'SHORT' : 'LONG')
             : (pos.size > 0 ? 'LONG' : 'SHORT');
+          const rawSize = Math.abs(pos.size);
+          const isContractBroker = activeExchange === 'kraken' && !isReal;
+          const notionalUsd = isContractBroker
+            ? rawSize
+            : (pos.entryPrice > 0 ? rawSize * pos.entryPrice : 0);
+          const coinQty = isContractBroker
+            ? (pos.entryPrice > 0 ? Number((notionalUsd / pos.entryPrice).toFixed(6)) : 0)
+            : rawSize;
+          const leverage = 10;
+
           activePositionInfo = {
+            exchange: activeExchange,
             symbol: 'BTC/USDT',
             side,
-            quantity: Math.abs(pos.size),
+            quantity: coinQty,
+            contracts: isContractBroker ? rawSize : null,
+            notionalUsd: Number(notionalUsd.toFixed(2)),
+            marginUsd: Number((notionalUsd / leverage).toFixed(2)),
+            sizeUnit: isContractBroker ? 'USD_CONTRACTS' : 'BASE',
             entryPrice: pos.entryPrice,
             unrealizedPnl: Number((pos.unrealizedPnl || 0).toFixed(2)),
-            leverage: 10,
+            leverage,
             stopLoss: pos.stopLoss ?? null,
             takeProfit: pos.takeProfit ?? null,
             protectionStatus: pos.protectionStatus ?? 'UNPROTECTED',
@@ -582,11 +600,28 @@ export const telemetryRoutes: FastifyPluginAsync = async (fastify: FastifyInstan
         // Silencioso
       }
 
+      const asset = activeExchange === 'hyperliquid' ? 'USDC' : 'USDT';
+      let accountState: any = null;
+      if (typeof broker.getAccountState === 'function') {
+        try {
+          accountState = await broker.getAccountState(asset);
+        } catch {}
+      }
+      const ledgerState = !isReal
+        ? await PaperAccountLedger.getOrReconstructBalance(activeExchange, 'demo', asset)
+        : null;
+      const capitalIntegrity = !isReal
+        ? await ReconciliationEngine.getInstance().verifyCapitalIntegrity(broker, 0.02)
+        : null;
+
       return {
         exchange: activeExchange,
         demo: demoBalance,
         real: realBalance,
         activeMode: isReal ? 'real' : 'demo',
+        accountState,
+        ledger: ledgerState,
+        capitalIntegrity,
         position: activePositionInfo,
         timestamp: Date.now()
       };
@@ -622,18 +657,27 @@ export const telemetryRoutes: FastifyPluginAsync = async (fastify: FastifyInstan
 
   /**
    * 9. GET /api/v1/telemetry/orders
-   * Obtiene el historial de órdenes persistidas en PostgreSQL.
+   * Obtiene el historial de órdenes persistidas en PostgreSQL (filtrado por cohorte activa salvo cohort=ALL).
    */
   fastify.get('/orders', async (request, reply) => {
     try {
-      const limit = Math.min(100, Math.max(1, parseInt((request.query as any)?.limit) || 50));
+      const q = (request.query as any) || {};
+      const limit = Math.min(100, Math.max(1, parseInt(q.limit) || 50));
+      const targetCohort = (q.cohort as string | undefined) || ExperimentCohortManager.getActiveCohortId();
       let orderList: any[] = [];
       try {
-        orderList = await db
-          .select()
-          .from(orders)
-          .orderBy(desc(orders.createdAt))
-          .limit(limit);
+        orderList = targetCohort && targetCohort !== 'ALL'
+          ? await db
+              .select()
+              .from(orders)
+              .where(eq(orders.cohortId, targetCohort))
+              .orderBy(desc(orders.createdAt))
+              .limit(limit)
+          : await db
+              .select()
+              .from(orders)
+              .orderBy(desc(orders.createdAt))
+              .limit(limit);
       } catch (e) {
         // Fallback
       }
@@ -646,18 +690,27 @@ export const telemetryRoutes: FastifyPluginAsync = async (fastify: FastifyInstan
 
   /**
    * 10. GET /api/v1/telemetry/trades
-   * Obtiene el historial de operaciones cerradas con PnL realizado.
+   * Obtiene el historial de operaciones cerradas con PnL realizado (filtrado por cohorte activa salvo cohort=ALL).
    */
   fastify.get('/trades', async (request, reply) => {
     try {
-      const limit = Math.min(100, Math.max(1, parseInt((request.query as any)?.limit) || 50));
+      const q = (request.query as any) || {};
+      const limit = Math.min(100, Math.max(1, parseInt(q.limit) || 50));
+      const targetCohort = (q.cohort as string | undefined) || ExperimentCohortManager.getActiveCohortId();
       let tradeList: any[] = [];
       try {
-        tradeList = await db
-          .select()
-          .from(trades)
-          .orderBy(desc(trades.entryTime))
-          .limit(limit);
+        tradeList = targetCohort && targetCohort !== 'ALL'
+          ? await db
+              .select()
+              .from(trades)
+              .where(eq(trades.cohortId, targetCohort))
+              .orderBy(desc(trades.entryTime))
+              .limit(limit)
+          : await db
+              .select()
+              .from(trades)
+              .orderBy(desc(trades.entryTime))
+              .limit(limit);
       } catch (e) {
         // Fallback
       }
@@ -665,6 +718,67 @@ export const telemetryRoutes: FastifyPluginAsync = async (fastify: FastifyInstan
     } catch (error: any) {
       fastify.log.error(`Error en GET /telemetry/trades: ${error.message}`);
       return [];
+    }
+  });
+
+  /**
+   * 11. GET /api/v1/telemetry/cohorts
+   * Lista las cohortes experimentales con sus límites, contadores y reportes Kelly persistidos.
+   */
+  fastify.get('/cohorts', async (_request, _reply) => {
+    const cohorts = await ExperimentCohortManager.listCohorts();
+    return {
+      activeCohortId: ExperimentCohortManager.getActiveCohortId(),
+      cohorts,
+      timestamp: Date.now(),
+    };
+  });
+
+  /**
+   * 12. GET /api/v1/telemetry/cohorts/:cohortId/audit
+   * Genera en tiempo real la auditoría verificable de payoff neto, comisiones, slippage y propuesta Kelly.
+   */
+  fastify.get('/cohorts/:cohortId/audit', async (request, _reply) => {
+    const cohortId = (request.params as any)?.cohortId || ExperimentCohortManager.getActiveCohortId();
+    const report = await ExperimentCohortManager.generateKellyAuditReport(cohortId);
+    return report;
+  });
+
+  /**
+   * 13. GET /api/v1/telemetry/ticker
+   * Proxy backend para obtener el precio exacto del broker activo (sin bloqueo CORS ni fallback a Binance).
+   */
+  fastify.get('/ticker', async (request, reply) => {
+    try {
+      const q = (request.query as any) || {};
+      const symbol = (q.symbol as string) || 'BTC/USDT';
+      const activeExchange = process.env.ACTIVE_EXCHANGE || 'kraken';
+      const broker = BrokerFactory.getDefaultBroker();
+
+      let price = 0;
+      if (typeof (broker as any).getTicker === 'function') {
+        const ticker = await (broker as any).getTicker(symbol);
+        if (ticker && typeof ticker.price === 'number' && ticker.price > 0) {
+          price = ticker.price;
+        }
+      }
+      if (price <= 0 && typeof broker.getMarketPrice === 'function') {
+        price = await broker.getMarketPrice(symbol);
+      }
+
+      if (price <= 0) {
+        return (reply as any).status(502).send({ error: 'TICKER_UNAVAILABLE', exchange: activeExchange, symbol });
+      }
+
+      return {
+        exchange: activeExchange,
+        symbol,
+        price,
+        timestamp: Date.now()
+      };
+    } catch (error: any) {
+      fastify.log.warn(`Error en GET /telemetry/ticker: ${error.message}`);
+      return (reply as any).status(502).send({ error: 'TICKER_FETCH_FAILED', message: error.message });
     }
   });
 };

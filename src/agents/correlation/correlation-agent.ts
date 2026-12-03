@@ -37,7 +37,7 @@ export class CorrelationAgent extends BaseAgent {
 
   private mapSymbolToYahooTicker(symbol: string): string {
     const clean = symbol.replace('/', '').toUpperCase();
-    if (clean.includes('BTC')) return 'BTC-USD';
+    if (clean.includes('BTC') || clean.includes('XBT')) return 'BTC-USD';
     if (clean.includes('ETH')) return 'ETH-USD';
     if (clean.includes('SOL')) return 'SOL-USD';
     if (clean.includes('XRP')) return 'XRP-USD';
@@ -49,14 +49,19 @@ export class CorrelationAgent extends BaseAgent {
     return `${base}-USD`;
   }
 
-  private async fetchYahooPriceSeries(ticker: string): Promise<{ prices: number[]; timestamps: number[] }> {
+  private async fetchYahooPriceSeries(
+    ticker: string,
+    interval: string = '1d',
+    range: string = '45d'
+  ): Promise<{ prices: number[]; timestamps: number[] }> {
     const now = Date.now();
-    const cached = this.memoryCache.get(ticker);
+    const cacheKey = `${ticker}:${interval}:${range}`;
+    const cached = this.memoryCache.get(cacheKey);
     if (cached && (now - cached.timestamp < this.CACHE_TTL_MS)) {
       return { prices: cached.prices, timestamps: cached.timestamps };
     }
 
-    const url = `https://query1.finance.yahoo.com/v8/finance/chart/${ticker}?interval=1d&range=45d`;
+    const url = `https://query1.finance.yahoo.com/v8/finance/chart/${ticker}?interval=${interval}&range=${range}`;
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 5000); // 5 seconds timeout
 
@@ -100,7 +105,7 @@ export class CorrelationAgent extends BaseAgent {
         }
       }
 
-      this.memoryCache.set(ticker, { prices: validCloses, timestamps: validTimestamps, timestamp: now });
+      this.memoryCache.set(cacheKey, { prices: validCloses, timestamps: validTimestamps, timestamp: now });
       return { prices: validCloses, timestamps: validTimestamps };
     } catch (error) {
       clearTimeout(timeoutId);
@@ -150,6 +155,33 @@ export class CorrelationAgent extends BaseAgent {
     if (coeficiente <= -0.4) return 'MODERADA_INVERSA';
     if (coeficiente <= -0.15) return 'DEBIL_INVERSA';
     return 'NEUTRAL';
+  }
+
+  /**
+   * Calcula el momentum/retorno reciente normalizado (-1.0 a +1.0) de un activo macro.
+   * Pondera el cambio reciente (1d y 3d) escalado por la volatilidad típica de cada clase de activo.
+   */
+  public calcularMomentumScore(prices: number[], assetKey: string): number {
+    const n = prices.length;
+    if (n < 2) return 0;
+
+    const last = prices[n - 1];
+    const prev1 = prices[n - 2];
+    const prev3 = prices[Math.max(0, n - 4)];
+
+    const ret1 = prev1 > 0 ? (last - prev1) / prev1 : 0;
+    const ret3 = prev3 > 0 ? (last - prev3) / prev3 : 0;
+    const retBlend = 0.6 * ret1 + 0.4 * ret3;
+
+    // Escalas empíricas de volatilidad por activo para mapear a [-1.0, +1.0]
+    let scale = 0.03;
+    if (assetKey === 'nasdaq' || assetKey === 'sp500') scale = 0.025; // 2.5% move en índices = 1.0
+    else if (assetKey === 'dxy') scale = 0.010;                      // 1.0% move en DXY = 1.0
+    else if (assetKey === 'vix') scale = 0.15;                       // 15% move en VIX = 1.0
+    else if (assetKey === 'eth' || assetKey === 'btc') scale = 0.04; // 4.0% move en crypto = 1.0
+    else if (assetKey === 'oro') scale = 0.02;                       // 2.0% move en Oro = 1.0
+
+    return Math.max(-1, Math.min(1, retBlend / scale));
   }
 
   /**
@@ -247,7 +279,12 @@ export class CorrelationAgent extends BaseAgent {
     const correlaciones: CorrelationItem[] = [];
     let descorrelacionAnomalaActiva = false;
     const anomaliasDetectadas: string[] = [];
-    const baseSymbol = symbol.split('/')[0] || '';
+    const cleanSymbol = symbol.replace('/', '').toUpperCase();
+    const baseSymbol = cleanSymbol.includes('BTC') || cleanSymbol.includes('XBT')
+      ? 'BTC'
+      : cleanSymbol.includes('ETH')
+        ? 'ETH'
+        : (symbol.split('/')[0] || '').toUpperCase();
     let controlesAusentes = 0;
 
     for (const ctrl of activosControlConfig) {
@@ -377,19 +414,77 @@ export class CorrelationAgent extends BaseAgent {
       }
     }
 
-    // 4. Consolidar Score de Sentimiento (-100 a +100)
-    let scoreAcumulado = 0;
-    const nasdaqCorr = correlaciones.find(c => c.activo === 'NASDAQ')?.coeficientePearson || 0;
-    const sp500Corr = correlaciones.find(c => c.activo === 'SP500')?.coeficientePearson || 0;
-    const dxyCorr = correlaciones.find(c => c.activo === 'DXY')?.coeficientePearson || 0;
-    const vixCorr = correlaciones.find(c => c.activo === 'VIX')?.coeficientePearson || 0;
+    // 4. Consolidar Score Direccional e Intermercado (-100 a +100)
+    // En temporalidades intradía (1m, 5m, 15m, 30m), priorizamos la sintonía 24/7 del par cripto en tiempo real (velas 15m)
+    // para evitar arrastrar cierres diarios de índices bursátiles que están cerrados o desfasados.
+    const isIntraday = ['1m', '3m', '5m', '15m', '30m'].includes(timeframe.toLowerCase());
+    const peerCryptoKey = baseSymbol === 'BTC' ? 'eth' : 'btc';
+    const peerCryptoName = baseSymbol === 'BTC' ? 'ETH' : 'BTC';
+    const peerTicker = baseSymbol === 'BTC' ? 'ETH-USD' : 'BTC-USD';
 
-    scoreAcumulado += nasdaqCorr * 40; 
-    scoreAcumulado += sp500Corr * 20; 
-    scoreAcumulado -= dxyCorr * 30;    
-    scoreAcumulado -= vixCorr * 10;    
+    let intradayPeerSeries: { prices: number[]; timestamps: number[] } | null = null;
+    if (isIntraday) {
+      try {
+        intradayPeerSeries = await this.fetchYahooPriceSeries(peerTicker, '15m', '2d');
+      } catch {
+        intradayPeerSeries = null;
+      }
+    }
 
-    let scoreConsolidado = Math.round(scoreAcumulado);
+    const benchmarksToScore = isIntraday
+      ? [
+          { key: peerCryptoKey, name: peerCryptoName, weight: 70 },
+          { key: 'nasdaq', name: 'NASDAQ', weight: 10 },
+          { key: 'sp500', name: 'SP500', weight: 5 },
+          { key: 'dxy', name: 'DXY', weight: 10 },
+          { key: 'vix', name: 'VIX', weight: 5 }
+        ]
+      : [
+          { key: peerCryptoKey, name: peerCryptoName, weight: 30 },
+          { key: 'nasdaq', name: 'NASDAQ', weight: 25 },
+          { key: 'sp500', name: 'SP500', weight: 15 },
+          { key: 'dxy', name: 'DXY', weight: 20 },
+          { key: 'vix', name: 'VIX', weight: 10 }
+        ];
+
+    let totalWeight = 0;
+    let weightedScore = 0;
+    const detallesMomentum: string[] = [];
+
+    for (const b of benchmarksToScore) {
+      const corr = correlaciones.find(c => c.activo === b.name)?.coeficientePearson ?? 0;
+      const serie = b.key === peerCryptoKey && intradayPeerSeries && intradayPeerSeries.prices.length >= 16
+        ? intradayPeerSeries
+        : seriesData[b.key];
+
+      if (!serie || serie.prices.length < 2) {
+        continue;
+      }
+
+      let mom = 0;
+      if (b.key === peerCryptoKey && intradayPeerSeries && serie === intradayPeerSeries) {
+        // Momentum intradía 1h (4 velas de 15m) + 3h (12 velas de 15m) escalado a 2.0%
+        const prices = serie.prices;
+        const n = prices.length;
+        const last = prices[n - 1];
+        const prev1h = prices[Math.max(0, n - 5)];
+        const prev3h = prices[Math.max(0, n - 13)];
+        const ret1h = prev1h > 0 ? (last - prev1h) / prev1h : 0;
+        const ret3h = prev3h > 0 ? (last - prev3h) / prev3h : 0;
+        mom = Math.max(-1, Math.min(1, (0.65 * ret1h + 0.35 * ret3h) / 0.02));
+      } else {
+        mom = this.calcularMomentumScore(serie.prices, b.key);
+      }
+
+      const push = corr * mom;
+
+      weightedScore += push * b.weight;
+      totalWeight += b.weight;
+
+      detallesMomentum.push(`${b.name}(r=${corr >= 0 ? '+' : ''}${corr.toFixed(2)}, mom=${mom >= 0 ? '+' : ''}${mom.toFixed(2)})`);
+    }
+
+    let scoreConsolidado = totalWeight > 0 ? Math.round((weightedScore / totalWeight) * 100) : 0;
 
     if (descorrelacionAnomalaActiva) {
       scoreConsolidado = Math.round(scoreConsolidado * 0.7); // Atenuar por incertidumbre
@@ -402,13 +497,18 @@ export class CorrelationAgent extends BaseAgent {
     const confianza = Math.max(0.1, Number((confianzaBase - (controlesAusentes * 0.1)).toFixed(2)));
 
     // 5. Elaboración de la justificación consolidada
-    let justificacion = `Análisis de Correlaciones Reales Completado. Beta de mercado respecto a NASDAQ: ${betaMercado}. `;
+    const nasdaqCorr = correlaciones.find(c => c.activo === 'NASDAQ')?.coeficientePearson ?? 0;
+    const dxyCorr = correlaciones.find(c => c.activo === 'DXY')?.coeficientePearson ?? 0;
+    const vixCorr = correlaciones.find(c => c.activo === 'VIX')?.coeficientePearson ?? 0;
+    const peerCorr = correlaciones.find(c => c.activo === peerCryptoName)?.coeficientePearson ?? 0;
+
+    let justificacion = `Análisis de Correlaciones Reales: Score Direccional: ${scoreConsolidado > 0 ? '+' : ''}${scoreConsolidado} (Beta NASDAQ: ${betaMercado}). `;
     if (descorrelacionAnomalaActiva) {
-      justificacion += `¡ATENCIÓN! Se detectan anomalías de desacoplamiento macro en: ${anomaliasDetectadas.join(', ')}. `;
+      justificacion += `¡ATENCIÓN! Desacoplamientos anómalos en: ${anomaliasDetectadas.join(', ')}. `;
     } else {
-      justificacion += `El comportamiento muestra sintonía con índices globales (NASDAQ r=${nasdaqCorr.toFixed(2)}) e inversa con el índice del dólar (DXY r=${dxyCorr.toFixed(2)}). `;
+      justificacion += `Confluencia macro: [${detallesMomentum.join(', ')}]. `;
     }
-    justificacion += `VIX operando en r=${vixCorr.toFixed(2)}.`;
+    justificacion += `Sintonía sectorial ${peerCryptoName} r=${peerCorr.toFixed(2)}, DXY r=${dxyCorr.toFixed(2)}, VIX r=${vixCorr.toFixed(2)}.`;
 
     // Estructura oficial del output de correlaciones
     const output: CorrelationAnalystOutput = {

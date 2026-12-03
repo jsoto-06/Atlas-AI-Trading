@@ -7,7 +7,8 @@ import {
   PositionProtection,
   ProtectionStatus,
   ProtectionMethod,
-  ProtectionTriggerResult
+  ProtectionTriggerResult,
+  LadderStage
 } from './types.ts';
 import { db } from '../../db/index.ts';
 import { positions, auditLogs } from '../../db/schema.ts';
@@ -63,6 +64,22 @@ export class PositionProtectionManager {
    * Registra un objeto de protección oficial para una posición activa.
    */
   public async registerProtection(protection: PositionProtection): Promise<void> {
+    if (protection.initialStopLoss === undefined) {
+      protection.initialStopLoss = protection.stopLoss;
+    }
+    if (protection.ladderStage === undefined) {
+      protection.ladderStage = 'INITIAL';
+    }
+    if (protection.highestPriceSinceEntry === undefined) {
+      protection.highestPriceSinceEntry = protection.entryPrice;
+    }
+    if (protection.lowestPriceSinceEntry === undefined) {
+      protection.lowestPriceSinceEntry = protection.entryPrice;
+    }
+    if (protection.maxFavorableR === undefined) {
+      protection.maxFavorableR = 0;
+    }
+
     this.protections.set(protection.symbol, protection);
     if (typeof protection.positionId === 'number') {
       this.positionIdMap.set(protection.positionId, protection.symbol);
@@ -160,16 +177,19 @@ export class PositionProtectionManager {
     }
 
     // Comprobación de integridad matemática básica
+    // En fases BE_LOCKED / CHAND_LADDER el SL puede haberse desplazado a ganancia (>= entrada en LONG / <= entrada en SHORT)
+    const isBreakEvenOrTrailing =
+      protection.ladderStage === 'BE_LOCKED' || protection.ladderStage === 'CHAND_LADDER';
     const validationErrors: string[] = [];
     if (protection.side === 'LONG') {
-      if (protection.stopLoss >= protection.entryPrice) {
+      if (!isBreakEvenOrTrailing && protection.stopLoss >= protection.entryPrice) {
         validationErrors.push(`Stop Loss ($${protection.stopLoss}) debe ser menor que precio de entrada ($${protection.entryPrice}) en LONG.`);
       }
       if (protection.takeProfit <= protection.entryPrice) {
         validationErrors.push(`Take Profit ($${protection.takeProfit}) debe ser mayor que precio de entrada ($${protection.entryPrice}) en LONG.`);
       }
     } else { // SHORT
-      if (protection.stopLoss <= protection.entryPrice) {
+      if (!isBreakEvenOrTrailing && protection.stopLoss <= protection.entryPrice) {
         validationErrors.push(`Stop Loss ($${protection.stopLoss}) debe ser mayor que precio de entrada ($${protection.entryPrice}) en SHORT.`);
       }
       if (protection.takeProfit >= protection.entryPrice) {
@@ -313,10 +333,204 @@ export class PositionProtectionManager {
   }
 
   /**
+   * Actualiza dinámicamente el Stop Loss (p.ej. Breakeven + Fees o Chandelier Trailing Stop)
+   * manteniendo invariante monotónica y persistencia en PostgreSQL.
+   */
+  public async updateStopLoss(
+    symbol: string,
+    newStopLoss: number,
+    stage?: LadderStage,
+    remainingContracts?: number
+  ): Promise<boolean> {
+    const protection = this.protections.get(symbol);
+    if (!protection || !Number.isFinite(newStopLoss) || newStopLoss <= 0) return false;
+
+    const roundedSl = Number(newStopLoss.toFixed(2));
+    protection.stopLoss = roundedSl;
+    if (stage) protection.ladderStage = stage;
+    protection.lastValidated = Date.now();
+
+    if (typeof protection.positionId === 'number' && protection.positionId > 0) {
+      try {
+        const updateSet: Record<string, any> = {
+          stopLoss: roundedSl.toString(),
+          lastProtectionValidation: new Date(),
+          updatedAt: new Date(),
+        };
+        if (remainingContracts !== undefined && remainingContracts > 0) {
+          updateSet.contracts = remainingContracts.toString();
+          if (remainingContracts >= 1) {
+            updateSet.nominal = remainingContracts.toString();
+          } else {
+            updateSet.quantity = remainingContracts.toString();
+          }
+        }
+        await db.update(positions).set(updateSet).where(eq(positions.id, protection.positionId));
+      } catch (err: any) {
+        console.warn(`[PositionProtectionManager] Aviso al persistir actualización de SL en DB: ${err.message || err}`);
+      }
+    }
+    return true;
+  }
+
+  /**
+   * Evalúa el Ladder P0–P3 + T (Prioridad P3) sobre una posición activa:
+   * - P0 (+1R): cierre parcial 40% (maker) + transición a P1 (SL a breakeven + 0.12% fees).
+   * - P2 (+2R): cierre parcial 40% adicional + transición a Chandelier trailing (1.5×ATR).
+   * - P3 (CHAND_LADDER): ajusta Stop Loss de forma monotónica con Chandelier (1.5×ATR).
+   * - T (Time-Stop 90 min): si la posición lleva >=90 min sin alcanzar +0.5R, cierra la posición.
+   */
+  public evaluateLadderStep(
+    symbol: string,
+    currentPrice: number,
+    nowMs: number = Date.now(),
+    currentAtr?: number,
+    currentContracts?: number
+  ): {
+    action: 'NONE' | 'PARTIAL_1R' | 'PARTIAL_2R' | 'CHANDELIER_TRAIL' | 'TIME_STOP_90M';
+    partialContracts?: number;
+    newStopLoss?: number;
+    stage?: LadderStage;
+    currentR?: number;
+    reason?: string;
+  } {
+    const protection = this.protections.get(symbol);
+    if (!protection || currentPrice <= 0 || protection.entryPrice <= 0) {
+      return { action: 'NONE' };
+    }
+
+    const initialSl = protection.initialStopLoss && protection.initialStopLoss > 0
+      ? protection.initialStopLoss
+      : protection.stopLoss;
+    if (!initialSl || initialSl <= 0) return { action: 'NONE' };
+
+    if (!protection.initialStopLoss) protection.initialStopLoss = initialSl;
+    if (!protection.ladderStage) protection.ladderStage = 'INITIAL';
+    if (currentContracts && currentContracts > 0 && !protection.initialContracts) {
+      protection.initialContracts = currentContracts;
+    }
+
+    const rDistance = Math.abs(protection.entryPrice - initialSl);
+    if (rDistance <= 0) return { action: 'NONE' };
+
+    const isLong = protection.side === 'LONG';
+    const favorableMove = isLong
+      ? currentPrice - protection.entryPrice
+      : protection.entryPrice - currentPrice;
+    const currentR = favorableMove / rDistance;
+
+    protection.highestPriceSinceEntry = Math.max(protection.highestPriceSinceEntry ?? protection.entryPrice, currentPrice);
+    protection.lowestPriceSinceEntry = Math.min(protection.lowestPriceSinceEntry ?? protection.entryPrice, currentPrice);
+    protection.maxFavorableR = Math.max(protection.maxFavorableR ?? 0, currentR);
+
+    const atr = currentAtr && currentAtr > 0 ? currentAtr : (protection.atrValue && protection.atrValue > 0 ? protection.atrValue : rDistance / 2);
+    const activeContracts = currentContracts ?? protection.initialContracts ?? 0;
+    const baseContracts = protection.initialContracts ?? activeContracts;
+    const stage = protection.ladderStage;
+    const isFractionalBase = activeContracts > 0 && activeContracts < 1;
+
+    const computePartialAmount = (): number => {
+      if (!isFractionalBase) {
+        if (activeContracts < 2) return 0;
+        const targetClose = Math.max(1, Math.round(baseContracts * 0.4));
+        return Math.min(activeContracts - 1, targetClose);
+      }
+      // En modo Real lineal PF_XBTUSD (tamaño mínimo 0.0001 BTC): solo hacer parcial si quedan >= 0.0001 BTC
+      if (activeContracts < 0.0003) return 0;
+      const minStep = 0.0001;
+      const targetClose = Math.max(minStep, Number((baseContracts * 0.4).toFixed(4)));
+      const maxAllowable = Number((activeContracts - minStep).toFixed(4));
+      return Math.min(maxAllowable, targetClose);
+    };
+
+    // P2: +2R (4×ATR) -> cerrar segundo parcial del 40% (si tamaño permite) y activar Chandelier trailing
+    if ((stage === 'INITIAL' || stage === 'PARTIAL_1_DONE' || stage === 'BE_LOCKED') && currentR >= 2.0 && activeContracts > 0) {
+      const partialContracts = computePartialAmount();
+      const chandRaw = isLong
+        ? protection.highestPriceSinceEntry - 1.5 * atr
+        : protection.lowestPriceSinceEntry + 1.5 * atr;
+      const beFloor = isLong
+        ? protection.entryPrice * 1.0012
+        : protection.entryPrice * 0.9988;
+      const newSl = isLong
+        ? Number(Math.max(protection.stopLoss, beFloor, chandRaw).toFixed(2))
+        : Number(Math.min(protection.stopLoss, beFloor, chandRaw).toFixed(2));
+
+      protection.ladderStage = 'CHAND_LADDER';
+      return {
+        action: 'PARTIAL_2R',
+        partialContracts,
+        newStopLoss: newSl,
+        stage: 'CHAND_LADDER',
+        currentR: Number(currentR.toFixed(2)),
+        reason: partialContracts > 0
+          ? `+2.0R alcanzado (${currentR.toFixed(2)}R). Parcial 40% (${partialContracts} ${isFractionalBase ? 'BTC' : 'contratos'}) + Chandelier SL @ $${newSl}.`
+          : `+2.0R alcanzado (${currentR.toFixed(2)}R). Cuenta micro (${activeContracts}): Chandelier SL @ $${newSl} sin split sub-mínimo.`,
+      };
+    }
+
+    // P0 + P1: +1R (o +0.8R en micro-cuenta indivisible) -> cerrar primer parcial del 40% (si tamaño permite) y mover SL a breakeven + 0.12% fees
+    const beTriggerR = (isFractionalBase && activeContracts < 0.0003) ? 0.8 : 1.0;
+    if (stage === 'INITIAL' && currentR >= beTriggerR && activeContracts > 0) {
+      const partialContracts = computePartialAmount();
+      const beRaw = isLong
+        ? protection.entryPrice * 1.0012
+        : protection.entryPrice * 0.9988;
+      const newSl = isLong
+        ? Number(Math.max(protection.stopLoss, beRaw).toFixed(2))
+        : Number(Math.min(protection.stopLoss, beRaw).toFixed(2));
+
+      protection.ladderStage = 'BE_LOCKED';
+      return {
+        action: 'PARTIAL_1R',
+        partialContracts,
+        newStopLoss: newSl,
+        stage: 'BE_LOCKED',
+        currentR: Number(currentR.toFixed(2)),
+        reason: partialContracts > 0
+          ? `+1.0R alcanzado (${currentR.toFixed(2)}R). Parcial 40% (${partialContracts} ${isFractionalBase ? 'BTC' : 'contratos'}) + SL a breakeven (+fees) @ $${newSl}.`
+          : `+1.0R alcanzado (${currentR.toFixed(2)}R). Cuenta micro (${activeContracts}): SL movido a breakeven (+fees) @ $${newSl} sin split sub-mínimo.`,
+      };
+    }
+
+    // P3: Ajuste monotónico de Chandelier trailing sobre el 20% runner
+    if (stage === 'CHAND_LADDER') {
+      const chandRaw = isLong
+        ? protection.highestPriceSinceEntry - 1.5 * atr
+        : protection.lowestPriceSinceEntry + 1.5 * atr;
+      const tightened = isLong
+        ? chandRaw > protection.stopLoss + 0.5
+        : chandRaw < protection.stopLoss - 0.5;
+      if (tightened) {
+        const newSl = Number(chandRaw.toFixed(2));
+        return {
+          action: 'CHANDELIER_TRAIL',
+          newStopLoss: newSl,
+          stage: 'CHAND_LADDER',
+          currentR: Number(currentR.toFixed(2)),
+          reason: `Chandelier trailing actualizado a $${newSl} (1.5×ATR desde extremo).`,
+        };
+      }
+    }
+
+    // T: Time-Stop 90 min si nunca alcanzó +0.5R
+    const heldMs = nowMs - protection.timestamp;
+    if (heldMs >= 90 * 60 * 1000 && protection.maxFavorableR < 0.5) {
+      return {
+        action: 'TIME_STOP_90M',
+        currentR: Number(currentR.toFixed(2)),
+        reason: `Time-Stop 90m: posición lleva ${Math.floor(heldMs / 60000)} min sin alcanzar +0.5R (maxR=${protection.maxFavorableR.toFixed(2)}R).`,
+      };
+    }
+
+    return { action: 'NONE', currentR: Number(currentR.toFixed(2)) };
+  }
+
+  /**
    * Limpia la protección y cancela exclusivamente las órdenes protectoras individuales (slOrderId y tpOrderId)
    * pertenecientes a la posición cerrada. No elimina la protección de memoria hasta confirmar la cancelación.
    */
-  public async onPositionClosed(symbol: string, broker?: any): Promise<boolean> {
+  public async onPositionClosed(symbol: string, broker?: any, forcePurge: boolean = false): Promise<boolean> {
     const releaseLock = await this.acquireLock(symbol);
     try {
       const protection = this.protections.get(symbol);
@@ -332,7 +546,7 @@ export class PositionProtectionManager {
             tpOrderId: protection.tpOrderId
           });
 
-          if (cancelRes && cancelRes.success === false) {
+          if (cancelRes && cancelRes.success === false && !forcePurge) {
             console.error(`[PositionProtectionManager] [ERROR CANCELACIÓN] Falló la cancelación individual de órdenes en ${symbol}: ${cancelRes.errors?.join('; ') || 'No confirmado'}`);
             protection.status = 'UNKNOWN';
             protection.validationErrors = cancelRes.errors;
@@ -340,8 +554,10 @@ export class PositionProtectionManager {
           }
         } catch (err: any) {
           console.error(`[PositionProtectionManager] Excepción al cancelar órdenes protectoras en exchange: ${err.message || err}`);
-          protection.status = 'UNKNOWN';
-          return false;
+          if (!forcePurge) {
+            protection.status = 'UNKNOWN';
+            return false;
+          }
         }
       }
 

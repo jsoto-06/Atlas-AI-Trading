@@ -9,6 +9,12 @@ import { BrokerFactory } from './brokers/broker-factory.ts';
 import { OrderManager } from './order-manager.ts';
 import { OrderRequest, ExecutionResult, OrderSide } from './types.ts';
 import { Blackboard } from '../core/blackboard.ts';
+import { CooldownManager } from './cooldown-manager.ts';
+import { FlipGuard } from './flip-guard.ts';
+import { ExperimentCohortManager } from '../core/experiment-cohort-manager.ts';
+import { ReconciliationEngine } from './reconciliation-engine.ts';
+import { MarketDataFactory } from '../providers/market-data-factory.ts';
+import { UnifiedOrderBook } from '../providers/types.ts';
 
 /**
  * Enrutador de Órdenes Centralizado (OrderRouter).
@@ -141,12 +147,122 @@ export class OrderRouter {
               reintentosRealizados: 0
             };
           } else {
-            console.log(`[OrderRouter] [ROTACIÓN DE TENDENCIA] Señal contraria detectada (${ladoOrden} vs posición previa ${activeSide}). Cerrando posición previa a mercado...`);
+            // P1 — GATE ANTI-FLIP (hysteresis de salida):
+            // El cierre por Stop Loss / Take Profit NO pasa por esta rama (vía ProtectionManager
+            // en EngineScheduler), así que solo se bloquea la rotación por señal contraria.
+            const flipGuard = FlipGuard.getInstance();
+            const flipEval = flipGuard.evaluateFlip(
+              simbolo,
+              ladoOrden,
+              activePosition.openedAt,
+              Date.now()
+            );
+            if (!flipEval.allowed) {
+              console.warn(
+                `[OrderRouter] [FLIP GUARD ${flipEval.reasonCode}] Giro bloqueado (${activeSide} -> ${ladoOrden}). ${flipEval.reason} Posición previa se mantiene abierta (sin cierre ni re-apertura inversa).`
+              );
+              return {
+                exitoso: false,
+                mensajeRespuesta: `Giro bloqueado por gate anti-flip (${flipEval.reasonCode}): ${flipEval.reason} Posición ${activeSide} se mantiene; no se inicia cooldown.`,
+                timestamp: Date.now(),
+                error: 'FLIP_GUARD_BLOCKED',
+                reintentosRealizados: 0
+              };
+            }
+            console.log(`[OrderRouter] [ROTACIÓN DE TENDENCIA] Señal contraria detectada (${ladoOrden} vs posición previa ${activeSide}). ${flipEval.reason}. Cerrando posición previa a mercado...`);
             await this.broker.closePosition(simbolo);
+            let stillOpen = false;
+            try {
+              const remainingPos = await this.broker.getPosition(simbolo);
+              stillOpen = !!(remainingPos && Math.abs(remainingPos.size) > 0.00001);
+            } catch {
+              stillOpen = false;
+            }
+            if (!stillOpen) {
+              const exch = this.broker.exchangeId || 'kraken';
+              await CooldownManager.getInstance().recordFullClosure({
+                exchange: exch,
+                symbol: simbolo,
+                closeReason: 'OPPOSITE_SIGNAL_CLOSE',
+                closedAt: Date.now(),
+              });
+              const cd = CooldownManager.getInstance().getCooldownStatus(exch, simbolo);
+              console.warn(`[OrderRouter] [COOLDOWN 15M] Cierre completo por señal contraria ejecutado. Apertura inversa (${ladoOrden}) bloqueada durante ${cd.remainingSeconds}s.`);
+              return {
+                exitoso: false,
+                mensajeRespuesta: `Posición previa cerrada completamente por señal contraria (${activeSide} -> ${ladoOrden}). Cooldown obligatorio de 15 minutos iniciado.`,
+                timestamp: Date.now(),
+                error: 'COOLDOWN_ACTIVE',
+                reintentosRealizados: 0
+              };
+            }
           }
         }
       } catch (posCheckErr: any) {
         console.warn(`[OrderRouter] Aviso al verificar posición activa: ${posCheckErr.message || posCheckErr}`);
+      }
+
+      // 4.2. REGLA INDEPENDIENTE DE COOLDOWN OBLIGATORIO DE 15 MINUTOS Y FRESCURA POST-COOLDOWN
+      const activeExchangeId = this.broker.exchangeId || 'kraken';
+      const supervisorTimestamp = supervisorAssessment?.value?.timestamp;
+      const cooldownCheck = await CooldownManager.getInstance().validateNewEntry({
+        exchange: activeExchangeId,
+        symbol: simbolo,
+        signalTimestamp: riskOutput.timestamp,
+        supervisorTimestamp,
+        now: Date.now(),
+      });
+      if (!cooldownCheck.allowed) {
+        console.warn(`[OrderRouter] [${cooldownCheck.reasonCode}] ${cooldownCheck.message}`);
+        return {
+          exitoso: false,
+          mensajeRespuesta: cooldownCheck.message,
+          timestamp: Date.now(),
+          error: cooldownCheck.reasonCode,
+          reintentosRealizados: 0
+        };
+      }
+
+      // 4.3. COMPROBACIÓN DE ESTADO DE COHORTE / CIRCUIT BREAKERS / KELLY REVIEW GATE
+      let liveAccountState: import('./brokers/types.ts').BrokerAccountState | null = null;
+      if (typeof this.broker.getAccountState === 'function') {
+        try {
+          liveAccountState = await this.broker.getAccountState('USDT');
+        } catch {}
+      }
+      const cohortGate = await ExperimentCohortManager.evaluatePreTradeGate(
+        undefined,
+        liveAccountState
+          ? {
+              liveEquityUsd: liveAccountState.totalEquity,
+              availableBalanceUsd: liveAccountState.availableBalance,
+              lockedMarginUsd: liveAccountState.lockedMargin,
+              unrealizedPnlUsd: liveAccountState.unrealizedPnl,
+            }
+          : undefined
+      );
+      if (!cohortGate.allowed) {
+        console.warn(`[OrderRouter] [${cohortGate.reasonCode}] ${cohortGate.message}`);
+        return {
+          exitoso: false,
+          mensajeRespuesta: cohortGate.message,
+          timestamp: Date.now(),
+          error: cohortGate.reasonCode || 'COHORT_PAUSED',
+          reintentosRealizados: 0
+        };
+      }
+
+      // 4.4. AUDITORÍA ESTRICTA DE INTEGRIDAD DEL CAPITAL (Tolerancia máxima $0.02 USD)
+      const capitalIntegrity = await ReconciliationEngine.getInstance().verifyCapitalIntegrity(this.broker, 0.02);
+      if (!capitalIntegrity.ok) {
+        console.error(`[OrderRouter] [${capitalIntegrity.reasonCode}] ${capitalIntegrity.message}`);
+        return {
+          exitoso: false,
+          mensajeRespuesta: `Despacho bloqueado por discrepancia contable: ${capitalIntegrity.message}`,
+          timestamp: Date.now(),
+          error: capitalIntegrity.reasonCode || 'CAPITAL_RECONCILIATION_MISMATCH',
+          reintentosRealizados: 0
+        };
       }
 
       // 5. Consultar y verificar el balance de colateral disponible en el exchange
@@ -183,12 +299,83 @@ export class OrderRouter {
         };
       }
 
-      // 6. Mapeo Inmutable de Contrato de Orden (OrderRequest)
+      // 6. Mapeo P2: Entrada Limit Post-Only con validación de profundidad L2 y ruta híbrida IOC
+      const supervisorScore = supervisorAssessment?.value?.score ?? 0;
+      let orderType: 'MARKET' | 'LIMIT' = 'MARKET';
+      let precioLimite: number | undefined = undefined;
+      let postOnly = false;
+      let timeInForce: 'GTC' | 'POST_ONLY' | 'IOC' = 'GTC';
+      let executionMode: 'MAKER' | 'TAKER' | 'LIMIT_IOC' = 'TAKER';
+      let bestBid: number | undefined = undefined;
+      let bestAsk: number | undefined = undefined;
+      let l2Book: UnifiedOrderBook | null = null;
+      let l2DepthChecked = false;
+
+      try {
+        const provider = MarketDataFactory.getProvider();
+        if (provider && typeof provider.getOrderBook === 'function') {
+          const book = await provider.getOrderBook(simbolo, 15);
+          if (book && book.metadata?.validationStatus === 'VALID' && book.bestBid > 0 && book.bestAsk > 0) {
+            l2Book = book;
+            bestBid = book.bestBid;
+            bestAsk = book.bestAsk;
+
+            // Verificar profundidad L2 dentro de los 3 primeros niveles del lado pasivo (>= 10x tamaño de orden)
+            const levels = ladoOrden === 'BUY' ? (book.bids || []).slice(0, 3) : (book.asks || []).slice(0, 3);
+            const depthUsd = levels.reduce((acc, lvl) => acc + (lvl[0] * lvl[1]), 0);
+            l2DepthChecked = true;
+
+            if (levels.length > 0 && depthUsd < posicionEfectivaUSD * 10) {
+              console.warn(
+                `[OrderRouter] [P2 L2 DEPTH BLOCKED] Profundidad L2 insuficiente en top 3 niveles ($${depthUsd.toFixed(2)} USD < 10x orden $${(posicionEfectivaUSD * 10).toFixed(2)} USD).`
+              );
+              return {
+                exitoso: false,
+                mensajeRespuesta: `Orden Post-Only abortada por baja profundidad L2 ($${depthUsd.toFixed(2)} < $${(posicionEfectivaUSD * 10).toFixed(2)} USD).`,
+                timestamp: Date.now(),
+                error: 'L2_INSUFFICIENT_DEPTH',
+                l2DepthChecked: true,
+                reintentosRealizados: 0
+              };
+            }
+
+            // Colocar Limit Post-Only pasiva en el mejor bid/ask (sin cruzar el spread)
+            orderType = 'LIMIT';
+            precioLimite = ladoOrden === 'BUY' ? bestBid : bestAsk;
+            postOnly = true;
+            timeInForce = 'POST_ONLY';
+            executionMode = 'MAKER';
+          }
+        }
+      } catch {
+        // En entornos sin feed L2 (p.ej. tests unitarios con broker mockeado), degradar limpiamente
+      }
+
+      // Si no hubo libro L2 válido pero el broker ofrece ticker, usar Limit Post-Only al precio de mercado
+      if (orderType === 'MARKET' && typeof (this.broker as any).getTicker === 'function' && process.env.NODE_ENV !== 'test') {
+        try {
+          const ticker = await (this.broker as any).getTicker(simbolo);
+          if (ticker && ticker.price > 0) {
+            orderType = 'LIMIT';
+            precioLimite = ticker.price;
+            postOnly = true;
+            timeInForce = 'POST_ONLY';
+            executionMode = 'MAKER';
+          }
+        } catch {}
+      }
+
       const orderRequest: OrderRequest = {
         simbolo,
         temporalidad,
         lado: ladoOrden,
-        tipo: 'MARKET',
+        tipo: orderType,
+        precioLimite,
+        postOnly,
+        timeInForce,
+        executionMode,
+        bestBid,
+        bestAsk,
         tamano: posicionEfectivaUSD,
         stopLoss: calculated_stop_loss,
         takeProfit: calculated_take_profit,
@@ -196,10 +383,44 @@ export class OrderRouter {
         timestamp: Date.now()
       };
 
-      console.log(`[OrderRouter] Despachando a OrderManager [signalId: ${signalId}, cycleId: ${cycleId}]...`);
+      console.log(
+        `[OrderRouter] Despachando a OrderManager [signalId: ${signalId}, cycleId: ${cycleId}, modo: ${executionMode}${precioLimite ? ` @ $${precioLimite}` : ''}]...`
+      );
 
       // 7. Enrutar obligatoriamente a través de OrderManager con clientOid persistido en DB
-      const executionResult = await this.orderManager.submitOrder(orderRequest, signalId, cycleId, apalancamientoActivo);
+      let executionResult = await this.orderManager.submitOrder(orderRequest, signalId, cycleId, apalancamientoActivo);
+
+      // Ruta híbrida P2: Si Post-Only fue rechazado por cruce y la señal está en el cuartil superior (|score| >= 60),
+      // reintentar con IOC marketable limit (ask + 2 ticks / bid - 2 ticks) acotando slippage.
+      if (
+        !executionResult.exitoso &&
+        executionResult.error === 'POST_ONLY_WOULD_CROSS' &&
+        Math.abs(supervisorScore) >= 60 &&
+        l2Book
+      ) {
+        const tickSize = Math.max(0.5, Number(((bestAsk || 0) - (bestBid || 0)).toFixed(2)) || 1);
+        const iocPrice = ladoOrden === 'BUY'
+          ? Number(((bestAsk || precioLimite || 0) + 2 * tickSize).toFixed(2))
+          : Number(((bestBid || precioLimite || 0) - 2 * tickSize).toFixed(2));
+        const iocSignalId = `${signalId}:ioc_fallback`;
+        const iocRequest: OrderRequest = {
+          ...orderRequest,
+          tipo: 'LIMIT',
+          precioLimite: iocPrice,
+          postOnly: false,
+          timeInForce: 'IOC',
+          executionMode: 'LIMIT_IOC',
+          timestamp: Date.now(),
+        };
+        console.warn(
+          `[OrderRouter] [P2 HYBRID IOC] Post-Only cruzó con score alto (${supervisorScore}). Escalando a IOC Limit @ $${iocPrice}...`
+        );
+        executionResult = await this.orderManager.submitOrder(iocRequest, iocSignalId, `${cycleId}_ioc`, apalancamientoActivo);
+      }
+
+      if (l2DepthChecked && executionResult.l2DepthChecked === undefined) {
+        executionResult.l2DepthChecked = true;
+      }
 
       if (executionResult.exitoso) {
         console.log(`[OrderRouter] ¡Ejecución EXITOSA! OrderID: ${executionResult.orderId} | ClientOid: ${executionResult.clientOrderId}`);

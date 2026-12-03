@@ -159,3 +159,80 @@ VALUES
     (1, 'global_risk_limit', '{"max_risk_per_trade_pct": 2.0, "max_drawdown_pct": 10.0}'::jsonb),
     (1, 'kelly_multiplier', '{"fraction": 0.25}'::jsonb)
 ON CONFLICT DO NOTHING;
+
+CREATE TABLE IF NOT EXISTS trade_cooldowns (
+    id SERIAL PRIMARY KEY,
+    exchange TEXT DEFAULT 'kraken' NOT NULL,
+    symbol TEXT NOT NULL,
+    last_position_id INTEGER,
+    last_close_reason TEXT,
+    last_closed_at TIMESTAMP NOT NULL,
+    cooldown_expires_at TIMESTAMP NOT NULL,
+    duration_seconds INTEGER DEFAULT 900 NOT NULL,
+    updated_at TIMESTAMP DEFAULT NOW() NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS trade_cooldowns_exchange_symbol_uidx
+    ON trade_cooldowns (exchange, symbol);
+
+ALTER TABLE IF EXISTS supervisor_decisions ADD COLUMN IF NOT EXISTS cohort_id TEXT DEFAULT 'PHASE_1_BASELINE' NOT NULL;
+ALTER TABLE IF EXISTS trades ADD COLUMN IF NOT EXISTS cohort_id TEXT DEFAULT 'PHASE_1_BASELINE' NOT NULL;
+ALTER TABLE IF EXISTS orders ADD COLUMN IF NOT EXISTS cohort_id TEXT DEFAULT 'PHASE_1_BASELINE' NOT NULL;
+ALTER TABLE IF EXISTS positions ADD COLUMN IF NOT EXISTS cohort_id TEXT DEFAULT 'PHASE_1_BASELINE' NOT NULL;
+
+CREATE INDEX IF NOT EXISTS supervisor_decisions_cohort_idx ON supervisor_decisions (cohort_id);
+CREATE INDEX IF NOT EXISTS trades_cohort_status_idx ON trades (cohort_id, status);
+CREATE INDEX IF NOT EXISTS orders_cohort_idx ON orders (cohort_id);
+CREATE INDEX IF NOT EXISTS positions_cohort_status_idx ON positions (cohort_id, status);
+
+CREATE TABLE IF NOT EXISTS experiment_cohorts (
+    cohort_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    exchange TEXT DEFAULT 'kraken' NOT NULL,
+    status TEXT DEFAULT 'PAUSED' NOT NULL,
+    risk_mode TEXT DEFAULT 'INITIAL_BOOTSTRAP' NOT NULL,
+    initial_capital_usd NUMERIC(20, 8) NOT NULL,
+    current_equity_usd NUMERIC(20, 8) NOT NULL,
+    ath_equity_usd NUMERIC(20, 8) NOT NULL,
+    day_start_equity_usd NUMERIC(20, 8) NOT NULL,
+    day_start_date TEXT NOT NULL,
+    realized_pnl_usd NUMERIC(20, 8) DEFAULT 0 NOT NULL,
+    daily_realized_pnl_usd NUMERIC(20, 8) DEFAULT 0 NOT NULL,
+    closed_trades_count INTEGER DEFAULT 0 NOT NULL,
+    winning_trades_count INTEGER DEFAULT 0 NOT NULL,
+    losing_trades_count INTEGER DEFAULT 0 NOT NULL,
+    consecutive_losses INTEGER DEFAULT 0 NOT NULL,
+    bootstrap_risk_pct NUMERIC(10, 6) DEFAULT 0.005000 NOT NULL,
+    bootstrap_max_risk_usd NUMERIC(20, 8) DEFAULT 5.00000000 NOT NULL,
+    bootstrap_max_notional_mult NUMERIC(10, 4) DEFAULT 1.5000 NOT NULL,
+    estimated_round_trip_fee_rate NUMERIC(10, 6) DEFAULT 0.001000 NOT NULL,
+    slippage_reserve_rate NUMERIC(10, 6) DEFAULT 0.000500 NOT NULL,
+    max_daily_loss_pct NUMERIC(10, 6) DEFAULT 0.030000 NOT NULL,
+    max_drawdown_pct NUMERIC(10, 6) DEFAULT 0.080000 NOT NULL,
+    bootstrap_max_drawdown_pct NUMERIC(10, 6) DEFAULT 0.050000 NOT NULL,
+    bootstrap_max_consecutive_losses INTEGER DEFAULT 5 NOT NULL,
+    kelly_min_trades INTEGER DEFAULT 20 NOT NULL,
+    kelly_transition_approved BOOLEAN DEFAULT FALSE NOT NULL,
+    kelly_evaluation_report JSONB,
+    pause_reason TEXT,
+    paused_at TIMESTAMP,
+    started_at TIMESTAMP DEFAULT NOW() NOT NULL,
+    ended_at TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT NOW() NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS paper_account_state (
+    id SERIAL PRIMARY KEY,
+    exchange TEXT DEFAULT 'kraken' NOT NULL,
+    mode TEXT DEFAULT 'demo' NOT NULL,
+    asset TEXT DEFAULT 'USDT' NOT NULL,
+    initial_capital_usd NUMERIC(20, 8) NOT NULL,
+    realized_pnl_usd NUMERIC(20, 8) DEFAULT 0 NOT NULL,
+    locked_margin_usd NUMERIC(20, 8) DEFAULT 0 NOT NULL,
+    available_balance_usd NUMERIC(20, 8) NOT NULL,
+    equity_usd NUMERIC(20, 8) NOT NULL,
+    last_trade_id INTEGER,
+    active_cohort_id TEXT DEFAULT 'PHASE_2_COOLDOWN_15M' NOT NULL,
+    updated_at TIMESTAMP DEFAULT NOW() NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS paper_account_state_exchange_mode_asset_uidx
+    ON paper_account_state (exchange, mode, asset);

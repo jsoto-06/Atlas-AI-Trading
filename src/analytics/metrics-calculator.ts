@@ -4,9 +4,11 @@
  */
 
 import { db } from '../db/index.ts';
-import { trades, settings } from '../db/schema.ts';
-import { eq, and, isNotNull } from 'drizzle-orm';
+import { trades, experimentCohorts } from '../db/schema.ts';
+import { eq, and } from 'drizzle-orm';
 import { PerformanceReport } from './types.ts';
+import { loadUnifiedRiskSettings } from '../core/risk-settings.ts';
+import { ExperimentCohortManager } from '../core/experiment-cohort-manager.ts';
 
 /**
  * Calculador de Métricas de Rendimiento Financiero (MetricsCalculator).
@@ -26,55 +28,59 @@ export class MetricsCalculator {
   /**
    * Obtiene el tamaño de cuenta registrado en la configuración global de riesgo.
    */
-  private async obtenerBalanceInicial(): Promise<number> {
-    try {
-      const filas = await db
-        .select()
-        .from(settings)
-        .where(eq(settings.key, 'global_risk_limits'))
-        .limit(1);
-
-      if (filas && filas.length > 0) {
-        const dbVal = filas[0].value as any;
-        if (dbVal && typeof dbVal.accountSizeUSD === 'number') {
-          return dbVal.accountSizeUSD;
+  private async obtenerBalanceInicial(cohortId?: string): Promise<number> {
+    if (cohortId && cohortId !== 'ALL') {
+      try {
+        const rows = await db
+          .select()
+          .from(experimentCohorts)
+          .where(eq(experimentCohorts.cohortId, cohortId))
+          .limit(1);
+        if (rows && rows.length > 0) {
+          const cap = parseFloat(rows[0].initialCapitalUsd);
+          if (Number.isFinite(cap) && cap > 0) return cap;
         }
+      } catch {
+        // Fallback below
+      }
+    }
+    try {
+      const unified = await loadUnifiedRiskSettings();
+      if (unified.accountSizeUSD > 0 && unified.rawSettings?.accountSizeUSD) {
+        return unified.accountSizeUSD;
+      }
+      if (unified.rawSettings?.accountSizeUSD) {
+        return unified.rawSettings.accountSizeUSD;
       }
     } catch (error) {
       console.warn('[MetricsCalculator] Error al leer balance inicial desde settings. Utilizando fallback por defecto:', error);
     }
-    return this.DEFAULT_ACCOUNT_SIZE;
+    return Number(process.env.PAPER_TRADING_BALANCE || this.DEFAULT_ACCOUNT_SIZE);
   }
 
   /**
    * Genera el reporte completo consolidado de analíticas y métricas de rendimiento.
-   * 
+   *
    * @param userId Opcional. ID de usuario específico para segmentar el reporte de rendimiento.
+   * @param cohortId Opcional. Cohorte experimental ('PHASE_1_BASELINE', 'PHASE_2_COOLDOWN_15M', o 'ALL').
    */
-  public async generateReport(userId?: number): Promise<PerformanceReport> {
+  public async generateReport(userId?: number, cohortId?: string): Promise<PerformanceReport> {
     console.log(`[MetricsCalculator] Iniciando cálculo de métricas avanzadas de rendimiento...`);
 
     try {
+      const targetCohort = cohortId || ExperimentCohortManager.getActiveCohortId();
       // 1. Obtener balance de inicio para la curva de equidad
-      const balanceInicial = await this.obtenerBalanceInicial();
+      const balanceInicial = await this.obtenerBalanceInicial(targetCohort);
 
       // 2. Extraer histórico de operaciones cerradas, ordenadas cronológicamente por hora de salida
-      let consulta = db
+      const filters: any[] = [eq(trades.status, 'CLOSED')];
+      if (userId !== undefined) filters.push(eq(trades.userId, userId));
+      if (targetCohort !== 'ALL') filters.push(eq(trades.cohortId, targetCohort));
+
+      const consulta = db
         .select()
         .from(trades)
-        .where(eq(trades.status, 'CLOSED'));
-
-      if (userId !== undefined) {
-        consulta = db
-          .select()
-          .from(trades)
-          .where(
-            and(
-              eq(trades.status, 'CLOSED'),
-              eq(trades.userId, userId)
-            )
-          );
-      }
+        .where(and(...filters));
 
       // Ordenamos las filas por exitTime de forma ascendente para estructurar la serie temporal
       const closedTradesRaw = await consulta;

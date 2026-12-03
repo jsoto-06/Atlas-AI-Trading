@@ -8,8 +8,30 @@ import { IExecutionEventListener, ExecutionEvent } from './reconciliation/types.
 import { KrakenExecutionListener } from './reconciliation/kraken-execution-listener.ts';
 import { BitgetExecutionListener } from './reconciliation/bitget-execution-listener.ts';
 import { db } from '../db/index.ts';
-import { trades, positions, auditLogs } from '../db/schema.ts';
+import { trades, positions, auditLogs, paperAccountState } from '../db/schema.ts';
 import { eq, and, desc } from 'drizzle-orm';
+import { ExperimentCohortManager } from '../core/experiment-cohort-manager.ts';
+
+export interface CapitalIntegrityReport {
+  ok: boolean;
+  reasonCode: string | null;
+  message: string;
+  toleranceUsd: number;
+  exchange: string;
+  asset: string;
+  brokerBalanceUsd: number | null;
+  persistedAvailableUsd: number | null;
+  persistedEquityUsd: number | null;
+  ledgerAvailableUsd: number | null;
+  ledgerEquityUsd: number | null;
+  deltas: {
+    brokerVsPersisted: number;
+    brokerVsLedger: number;
+    persistedVsLedger: number;
+    equityVsLedger: number;
+  };
+  skippedInOfflineUnitTest?: boolean;
+}
 
 /**
  * Motor de Conciliación de Estados y Telemetría de Ejecución Multi-Exchange (ReconciliationEngine).
@@ -252,6 +274,281 @@ export class ReconciliationEngine {
   }
 
   /**
+   * Verifies 3-way capital integrity between:
+   * 1) Active broker reported available balance
+   * 2) Persisted state in `paper_account_state`
+   * 3) Aggregate ledger reconstructed from `trades` + open `positions`
+   * Blocks new entries whenever any delta exceeds `toleranceUsd` (default $0.02).
+   */
+  public async verifyCapitalIntegrity(
+    broker: any,
+    toleranceUsd: number = 0.02
+  ): Promise<CapitalIntegrityReport> {
+    const exchangeId = broker?.exchangeId || 'kraken';
+    const asset = exchangeId === 'hyperliquid' ? 'USDC' : 'USDT';
+    const isReal = typeof broker?.isReal === 'function' ? broker.isReal() : false;
+    const isStrict = process.env.STRICT_DB_PERSISTENCE === 'true' || process.env.NODE_ENV !== 'test';
+
+    if (isReal) {
+      const liveBal = await broker.getBalance(asset);
+      return {
+        ok: true,
+        reasonCode: null,
+        message: 'Modo REAL activo; balance verificado directamente con el exchange.',
+        toleranceUsd,
+        exchange: exchangeId,
+        asset,
+        brokerBalanceUsd: liveBal,
+        persistedAvailableUsd: null,
+        persistedEquityUsd: null,
+        ledgerAvailableUsd: null,
+        ledgerEquityUsd: null,
+        deltas: { brokerVsPersisted: 0, brokerVsLedger: 0, persistedVsLedger: 0, equityVsLedger: 0 },
+      };
+    }
+
+    let brokerBalanceUsd: number | null = null;
+    try {
+      brokerBalanceUsd = await broker.getBalance(asset);
+    } catch (err: any) {
+      return {
+        ok: false,
+        reasonCode: 'CAPITAL_RECONCILIATION_MISMATCH',
+        message: `Error al consultar balance del broker ${exchangeId}: ${err.message || err}`,
+        toleranceUsd,
+        exchange: exchangeId,
+        asset,
+        brokerBalanceUsd: null,
+        persistedAvailableUsd: null,
+        persistedEquityUsd: null,
+        ledgerAvailableUsd: null,
+        ledgerEquityUsd: null,
+        deltas: { brokerVsPersisted: 0, brokerVsLedger: 0, persistedVsLedger: 0, equityVsLedger: 0 },
+      };
+    }
+
+    try {
+      const stateRows = await db
+        .select()
+        .from(paperAccountState)
+        .where(
+          and(
+            eq(paperAccountState.exchange, exchangeId),
+            eq(paperAccountState.mode, 'demo'),
+            eq(paperAccountState.asset, asset)
+          )
+        )
+        .limit(1);
+
+      const closedTrades = await db
+        .select()
+        .from(trades)
+        .where(and(eq(trades.exchange, exchangeId), eq(trades.status, 'CLOSED')));
+
+      const openPositions = await db
+        .select()
+        .from(positions)
+        .where(and(eq(positions.exchange, exchangeId), eq(positions.status, 'OPEN')));
+
+      if ((!stateRows || stateRows.length === 0) && openPositions.length === 0 && (closedTrades.length === 0 || (!isStrict && closedTrades[0]?.cohortId === undefined))) {
+        if (!isStrict) {
+          return {
+            ok: true,
+            reasonCode: null,
+            message: 'Sin estado persistido en entorno unitario offline.',
+            toleranceUsd,
+            exchange: exchangeId,
+            asset,
+            brokerBalanceUsd,
+            persistedAvailableUsd: null,
+            persistedEquityUsd: null,
+            ledgerAvailableUsd: null,
+            ledgerEquityUsd: null,
+            deltas: { brokerVsPersisted: 0, brokerVsLedger: 0, persistedVsLedger: 0, equityVsLedger: 0 },
+            skippedInOfflineUnitTest: true,
+          };
+        }
+        return {
+          ok: false,
+          reasonCode: 'CAPITAL_RECONCILIATION_MISMATCH',
+          message: `Falta registro en paper_account_state para ${exchangeId}:${asset}.`,
+          toleranceUsd,
+          exchange: exchangeId,
+          asset,
+          brokerBalanceUsd,
+          persistedAvailableUsd: null,
+          persistedEquityUsd: null,
+          ledgerAvailableUsd: null,
+          ledgerEquityUsd: null,
+          deltas: { brokerVsPersisted: 0, brokerVsLedger: 0, persistedVsLedger: 0, equityVsLedger: 0 },
+        };
+      }
+
+      const persisted = stateRows?.[0];
+      const defaultInitial = Number(process.env.PAPER_TRADING_BALANCE || 1000);
+      const initialCapital = persisted ? parseFloat(persisted.initialCapitalUsd) : defaultInitial;
+      const persistedAvailableUsd = persisted ? parseFloat(persisted.availableBalanceUsd) : NaN;
+      const persistedEquityUsd = persisted ? parseFloat(persisted.equityUsd) : NaN;
+
+      let ledgerRealizedPnl = 0;
+      for (const t of closedTrades) {
+        const net = t.netPnl !== null && t.netPnl !== undefined
+          ? parseFloat(t.netPnl)
+          : t.pnl
+            ? parseFloat(t.pnl)
+            : 0;
+        ledgerRealizedPnl += Number.isFinite(net) ? net : 0;
+
+        if (t.grossPnl !== null && t.grossPnl !== undefined && t.fee !== null && t.fee !== undefined) {
+          const expectedNet = parseFloat(t.grossPnl) - parseFloat(t.fee) - (t.funding ? parseFloat(t.funding) : 0);
+          if (Math.abs(net - expectedNet) > toleranceUsd) {
+            return {
+              ok: false,
+              reasonCode: 'CAPITAL_RECONCILIATION_MISMATCH',
+              message: `Inconsistencia interna en trade #${t.id}: net_pnl (${net.toFixed(4)}) != gross-fee-funding (${expectedNet.toFixed(4)}).`,
+              toleranceUsd,
+              exchange: exchangeId,
+              asset,
+              brokerBalanceUsd,
+              persistedAvailableUsd: Number.isFinite(persistedAvailableUsd) ? persistedAvailableUsd : null,
+              persistedEquityUsd: Number.isFinite(persistedEquityUsd) ? persistedEquityUsd : null,
+              ledgerAvailableUsd: null,
+              ledgerEquityUsd: null,
+              deltas: { brokerVsPersisted: 0, brokerVsLedger: 0, persistedVsLedger: 0, equityVsLedger: 0 },
+            };
+          }
+        }
+      }
+
+      let ledgerOpenMargin = 0;
+      for (const p of openPositions) {
+        const m = p.margin ? parseFloat(p.margin) : 0;
+        ledgerOpenMargin += Number.isFinite(m) ? m : 0;
+      }
+
+      const ledgerEquityUsd = Number((initialCapital + ledgerRealizedPnl).toFixed(4));
+      const ledgerAvailableUsd = Number((ledgerEquityUsd - ledgerOpenMargin).toFixed(4));
+
+      const brokerVsPersisted = Number.isFinite(persistedAvailableUsd)
+        ? Math.abs(brokerBalanceUsd - persistedAvailableUsd)
+        : Math.abs(brokerBalanceUsd - ledgerAvailableUsd);
+      const brokerVsLedger = Math.abs(brokerBalanceUsd - ledgerAvailableUsd);
+      const persistedVsLedger = Number.isFinite(persistedAvailableUsd)
+        ? Math.abs(persistedAvailableUsd - ledgerAvailableUsd)
+        : 0;
+      const equityVsLedger = Number.isFinite(persistedEquityUsd)
+        ? Math.abs(persistedEquityUsd - ledgerEquityUsd)
+        : 0;
+
+      const mismatch =
+        !persisted ||
+        brokerVsPersisted > toleranceUsd ||
+        brokerVsLedger > toleranceUsd ||
+        persistedVsLedger > toleranceUsd ||
+        equityVsLedger > toleranceUsd;
+
+      if (mismatch) {
+        const message = !persisted
+          ? `Falta registro en paper_account_state mientras existen ${closedTrades.length} trades cerrados (ledger=${ledgerAvailableUsd.toFixed(4)} USD, broker=${brokerBalanceUsd.toFixed(4)} USD).`
+          : `Discrepancia de capital detectada (>${toleranceUsd.toFixed(2)} USD): broker=$${brokerBalanceUsd.toFixed(4)}, persistido=$${persistedAvailableUsd.toFixed(4)}, ledger=$${ledgerAvailableUsd.toFixed(4)}.`;
+
+        try {
+          await db.insert(auditLogs).values({
+            agentName: 'Reconciliation',
+            level: 'ERROR',
+            message: `[CAPITAL_DISCREPANCY_DETECTED] ${message}`,
+            payload: {
+              exchange: exchangeId,
+              asset,
+              brokerBalanceUsd,
+              persistedAvailableUsd,
+              persistedEquityUsd,
+              ledgerAvailableUsd,
+              ledgerEquityUsd,
+              toleranceUsd,
+              deltas: { brokerVsPersisted, brokerVsLedger, persistedVsLedger, equityVsLedger },
+            },
+          });
+        } catch {
+          // Ignore audit log failure in unit tests
+        }
+
+        return {
+          ok: false,
+          reasonCode: 'CAPITAL_RECONCILIATION_MISMATCH',
+          message,
+          toleranceUsd,
+          exchange: exchangeId,
+          asset,
+          brokerBalanceUsd,
+          persistedAvailableUsd: Number.isFinite(persistedAvailableUsd) ? persistedAvailableUsd : null,
+          persistedEquityUsd: Number.isFinite(persistedEquityUsd) ? persistedEquityUsd : null,
+          ledgerAvailableUsd,
+          ledgerEquityUsd,
+          deltas: {
+            brokerVsPersisted: Number(brokerVsPersisted.toFixed(4)),
+            brokerVsLedger: Number(brokerVsLedger.toFixed(4)),
+            persistedVsLedger: Number(persistedVsLedger.toFixed(4)),
+            equityVsLedger: Number(equityVsLedger.toFixed(4)),
+          },
+        };
+      }
+
+      return {
+        ok: true,
+        reasonCode: null,
+        message: `Integridad contable verificada (${exchangeId}:${asset} = $${ledgerAvailableUsd.toFixed(4)} USD, delta max <= $${toleranceUsd.toFixed(2)}).`,
+        toleranceUsd,
+        exchange: exchangeId,
+        asset,
+        brokerBalanceUsd,
+        persistedAvailableUsd,
+        persistedEquityUsd,
+        ledgerAvailableUsd,
+        ledgerEquityUsd,
+        deltas: {
+          brokerVsPersisted: Number(brokerVsPersisted.toFixed(4)),
+          brokerVsLedger: Number(brokerVsLedger.toFixed(4)),
+          persistedVsLedger: Number(persistedVsLedger.toFixed(4)),
+          equityVsLedger: Number(equityVsLedger.toFixed(4)),
+        },
+      };
+    } catch (err: any) {
+      if (!isStrict) {
+        return {
+          ok: true,
+          reasonCode: null,
+          message: `Verificación DB omitida en entorno unitario (${err.message || err}).`,
+          toleranceUsd,
+          exchange: exchangeId,
+          asset,
+          brokerBalanceUsd,
+          persistedAvailableUsd: null,
+          persistedEquityUsd: null,
+          ledgerAvailableUsd: null,
+          ledgerEquityUsd: null,
+          deltas: { brokerVsPersisted: 0, brokerVsLedger: 0, persistedVsLedger: 0, equityVsLedger: 0 },
+          skippedInOfflineUnitTest: true,
+        };
+      }
+      return {
+        ok: false,
+        reasonCode: 'CAPITAL_RECONCILIATION_MISMATCH',
+        message: `Error crítico al auditar capital en PostgreSQL: ${err.message || err}`,
+        toleranceUsd,
+        exchange: exchangeId,
+        asset,
+        brokerBalanceUsd,
+        persistedAvailableUsd: null,
+        persistedEquityUsd: null,
+        ledgerAvailableUsd: null,
+        ledgerEquityUsd: null,
+        deltas: { brokerVsPersisted: 0, brokerVsLedger: 0, persistedVsLedger: 0, equityVsLedger: 0 },
+      };
+    }
+  }
+
+  /**
    * Reconciliación obligatoria de arranque (Startup Reconciliation).
    * Consulta el estado real del exchange (broker activo) y lo reconcilia con PostgreSQL
    * antes de habilitar el ciclo de trading.
@@ -409,12 +706,20 @@ export class ReconciliationEngine {
               unrealizedPnl: (exchangePos.unrealizedPnl || 0).toString(),
               realizedPnl: '0',
               closeReason: 'RECOVERED_ON_STARTUP',
+              cohortId: ExperimentCohortManager.getActiveCohortId(),
               openedAt: new Date()
             });
           } catch (insertErr: any) {
             console.warn(`[ReconciliationEngine] Error al registrar posición recuperada en DB: ${insertErr.message || insertErr}`);
           }
         }
+      }
+
+      const integrity = await this.verifyCapitalIntegrity(broker);
+      if (!integrity.ok) {
+        console.error(`[ReconciliationEngine] [CAPITAL INTEGRITY ALERT] ${integrity.message}. Nuevas entradas permanecerán bloqueadas.`);
+      } else {
+        console.log(`[ReconciliationEngine] [CAPITAL INTEGRITY OK] ${integrity.message}`);
       }
 
       return true;

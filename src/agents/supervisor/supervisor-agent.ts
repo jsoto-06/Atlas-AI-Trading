@@ -55,15 +55,16 @@ export class SupervisorAgent extends BaseAgent {
   public readonly name: AgentName = 'Supervisor';
   public readonly isFastLoop: boolean = false; // Agente Slow-Loop cognitivo y de toma de decisiones final
 
-  // Pesos base del ecosistema analítico (deben sumar 1.0)
+  // Pesos base orientados a intradía sobre el gráfico y microestructura del activo (deben sumar 1.0)
+  // OnChain se excluye (0.00) por ser métrica diaria lenta que introduce sesgo alcista fijo en 15m.
   private readonly BASE_WEIGHTS: Record<AgentName, number> = {
-    OrderFlow: 0.24,
-    TechnicalAnalyst: 0.20,
-    Liquidation: 0.16,
-    OnChain: 0.12,
-    Correlation: 0.12,
-    Divergence: 0.10,
-    Sentiment: 0.06,
+    TechnicalAnalyst: 0.36,
+    OrderFlow: 0.30,
+    Divergence: 0.18,
+    Correlation: 0.06,
+    Liquidation: 0.06,
+    Sentiment: 0.04,
+    OnChain: 0.00, // Solo informativo en intradía (evita sesgo diario alcista en 15m)
     News: 0.00, // DESACTIVADO POR PETICIÓN DEL USUARIO
     Supervisor: 0, // El supervisor no se pondera a sí mismo
     Backtesting: 0,

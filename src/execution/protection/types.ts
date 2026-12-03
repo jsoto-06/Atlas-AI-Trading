@@ -14,6 +14,13 @@ export type ProtectionMethod =
   | 'FIXED_RISK_RATIO'     // Ratio fijo de salvaguarda
   | 'MANUAL';              // Configuración manual del operador
 
+export type LadderStage =
+  | 'INITIAL'
+  | 'PARTIAL_1_DONE'
+  | 'BE_LOCKED'
+  | 'PARTIAL_2_DONE'
+  | 'CHAND_LADDER';
+
 export interface PositionProtection {
   positionId: number | string;
   exchange: string;
@@ -33,6 +40,13 @@ export interface PositionProtection {
   validationErrors?: string[];
   atrValue?: number;
   riskRewardRatio?: number;
+  // Campos del ladder de parciales y trailing stop (Prioridad P3)
+  initialStopLoss?: number;
+  initialContracts?: number;
+  ladderStage?: LadderStage;
+  highestPriceSinceEntry?: number;
+  lowestPriceSinceEntry?: number;
+  maxFavorableR?: number;
 }
 
 export interface ProtectiveOrderRequest {
@@ -43,6 +57,10 @@ export interface ProtectiveOrderRequest {
   takeProfit: number;
   clientOid: string;
   positionId?: number | string;
+  slOrderType?: 'STP' | 'STOP_LIMIT';
+  slLimitPrice?: number;
+  tpOrderType?: 'TAKE_PROFIT' | 'LIMIT_POST_ONLY';
+  tpReduceOnly?: boolean;
 }
 
 export interface ProtectiveOrdersResult {
@@ -50,12 +68,15 @@ export interface ProtectiveOrdersResult {
   status: ProtectionStatus;
   slOrderId?: string;
   tpOrderId?: string;
+  slOrderType?: 'STP' | 'STOP_LIMIT';
+  tpOrderType?: 'TAKE_PROFIT' | 'LIMIT_POST_ONLY';
+  slLimitPrice?: number;
   error?: string;
 }
 
 export interface ProtectionTriggerResult {
   triggered: boolean;
-  reason?: 'STOP_LOSS' | 'TAKE_PROFIT';
+  reason?: 'STOP_LOSS' | 'TAKE_PROFIT' | 'TIME_STOP_90M';
   targetPrice?: number;
   executedPrice?: number;
 }

@@ -25,6 +25,12 @@ export interface PositionInfo {
   tpOrderId?: string;
   lastValidated?: number;
   queryVerified?: boolean;
+  /**
+   * Instante (ms epoch) en el que la posición fue abierta. Usado por el gate
+   * anti-flip (FlipGuard) para medir el hold mínimo antes de permitir un giro.
+   * `undefined` => edad desconocida => el gate bloquea el flip (fail-safe).
+   */
+  openedAt?: number;
 }
 
 export interface ProtectiveOrderIds {
@@ -43,6 +49,14 @@ export interface PositionQueryResult {
   verified: boolean;
   position: PositionInfo | null;
   error?: string;
+}
+
+export interface BrokerAccountState {
+  availableBalance: number;
+  lockedMargin: number;
+  unrealizedPnl: number;
+  totalEquity: number;
+  asset: string;
 }
 
 export interface TickerInfo {
@@ -98,6 +112,16 @@ export interface IExchangeBroker {
    * Consulta el balance disponible para un activo de margen (ej. USDT, USD).
    */
   getBalance(asset: string): Promise<number>;
+
+  /**
+   * Consulta el estado contable completo (balance disponible, margen bloqueado, PnL flotante y equity total).
+   */
+  getAccountState?(asset?: string): Promise<BrokerAccountState>;
+
+  /**
+   * Consulta la equity total de la cuenta (availableBalance + lockedMargin + unrealizedPnl).
+   */
+  getEquity?(asset?: string): Promise<number>;
 
   /**
    * Consulta la posición activa actual para un símbolo.
