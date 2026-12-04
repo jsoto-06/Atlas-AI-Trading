@@ -134,6 +134,17 @@ export function formatKrakenRealOrderSize(
 }
 
 /**
+ * Nocional mínimo (USD) de una orden real en Kraken Futures al precio dado:
+ * contratos lineales PF_* = tamaño mínimo en moneda base × precio; inversos PI_* = 1 contrato = $1.
+ */
+export function krakenMinOrderNotionalUsd(symbol: string, price: number): number {
+  const krakenSym = mapKrakenSymbol(symbol);
+  if (krakenSym.startsWith('PI_')) return 1;
+  const minBase = krakenSym === 'PF_ETHUSD' ? 0.001 : krakenSym === 'PF_SOLUSD' ? 0.01 : 0.0001;
+  return price > 0 ? minBase * price : Infinity;
+}
+
+/**
  * Ajusta el precio al tickSize oficial de Kraken Futures para evitar rechazos invalidPrice:
  * - PF_XBTUSD / PI_XBTUSD tienen tickSize = 1 (dólares enteros).
  */

@@ -15,6 +15,7 @@ import { PositionProtectionManager } from '../../execution/protection/position-p
 import { loadUnifiedRiskSettings, DEFAULT_UNIFIED_RISK_SETTINGS } from '../../core/risk-settings.ts';
 import { ExperimentCohortManager, ExperimentCohortState } from '../../core/experiment-cohort-manager.ts';
 import { ReconciliationEngine } from '../../execution/reconciliation-engine.ts';
+import { krakenMinOrderNotionalUsd } from '../../execution/brokers/kraken-utils.ts';
 
 /**
  * Agente Gestor de Riesgos (Risk Manager Agent - Firewall Matemático Determinista).
@@ -652,6 +653,23 @@ export class RiskManagerAgent extends BaseAgent {
           // Aplicar multiplicador de sesión UTC (F7) al nocional aprobado
           if (safe_to_operate && sessionMultiplier < 1.0 && max_position_size > 0) {
             max_position_size = Number(Math.max(1, max_position_size * sessionMultiplier).toFixed(2));
+          }
+
+          // Tamaño mínimo del contrato en Kraken real: si el riesgo aprobado no alcanza la orden más pequeña,
+          // se rechaza aquí (motivo visible en el panel) en lugar de enviar una orden que el broker no puede
+          // ejecutar sin superar el riesgo. Ocurre en cuentas pequeñas con stops amplios (alta volatilidad).
+          const brokerIsKrakenReal =
+            !isBacktest && activeBroker?.exchangeId === 'kraken' && typeof activeBroker.isReal === 'function' && activeBroker.isReal();
+          if (safe_to_operate && brokerIsKrakenReal && max_position_size > 0) {
+            const minNotional = krakenMinOrderNotionalUsd(symbol, precioActual);
+            if (max_position_size < minNotional) {
+              safe_to_operate = false;
+              const slPctTxt = ((distanciaSL / precioActual) * 100).toFixed(2);
+              rejection_reason =
+                `[MIN SIZE] Tamaño aprobado $${max_position_size.toFixed(2)} < mínimo del contrato $${minNotional.toFixed(2)}. ` +
+                `Con el riesgo por operación configurado y un stop del ${slPctTxt}%, la volatilidad es demasiado alta para esta cuenta.`;
+              max_position_size = 0;
+            }
           }
         }
       }

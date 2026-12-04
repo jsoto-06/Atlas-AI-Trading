@@ -57,7 +57,8 @@ export class EngineScheduler {
   private cycleInProgress = false;
 
   private symbol = 'BTC/USDT';
-  private timeframe = '15m';
+  // Temporalidad por defecto al arrancar (ENGINE_TIMEFRAME en .env: '15m' o '1h'); el panel puede cambiarla.
+  private timeframe = process.env.ENGINE_TIMEFRAME === '1h' ? '1h' : '15m';
   private intervalMs = 60_000; // 1 minuto por defecto entre ciclos
   private lastCycleAt: number | null = null;
   private lastCycleError: string | null = null;
