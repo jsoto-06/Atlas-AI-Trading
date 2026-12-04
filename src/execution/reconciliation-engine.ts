@@ -47,6 +47,7 @@ export class ReconciliationEngine {
   private static instance: ReconciliationEngine | null = null;
   private listeners: Set<IExecutionEventListener> = new Set();
   private processedEvents: Set<string> = new Set(); // Cache de idempotencia para eventos de ejecución
+  private lastRealMismatchAuditAt: number = 0; // Evita registrar la misma discrepancia en cada ciclo de 60s
 
   public static getInstance(listener?: IExecutionEventListener | BitgetWebSocketListener): ReconciliationEngine {
     if (!ReconciliationEngine.instance) {
@@ -290,21 +291,7 @@ export class ReconciliationEngine {
     const isStrict = process.env.STRICT_DB_PERSISTENCE === 'true' || process.env.NODE_ENV !== 'test';
 
     if (isReal) {
-      const liveBal = await broker.getBalance(asset);
-      return {
-        ok: true,
-        reasonCode: null,
-        message: 'Modo REAL activo; balance verificado directamente con el exchange.',
-        toleranceUsd,
-        exchange: exchangeId,
-        asset,
-        brokerBalanceUsd: liveBal,
-        persistedAvailableUsd: null,
-        persistedEquityUsd: null,
-        ledgerAvailableUsd: null,
-        ledgerEquityUsd: null,
-        deltas: { brokerVsPersisted: 0, brokerVsLedger: 0, persistedVsLedger: 0, equityVsLedger: 0 },
-      };
+      return this.verifyRealCapitalIntegrity(broker, exchangeId, asset, toleranceUsd, isStrict);
     }
 
     let brokerBalanceUsd: number | null = null;
@@ -553,6 +540,134 @@ export class ReconciliationEngine {
    * Consulta el estado real del exchange (broker activo) y lo reconcilia con PostgreSQL
    * antes de habilitar el ciclo de trading.
    */
+  /**
+   * Modo REAL: compara la equity realizada del exchange (equity total − PnL no realizado) con la equity
+   * contable de la cohorte activa en PostgreSQL. Cualquier diferencia mayor que la tolerancia bloquea
+   * nuevas entradas (fail-closed), igual que en paper. Si el exchange o la cohorte no se pueden leer, también bloquea.
+   *
+   * Nota: con una posición abierta, Kraken ya ha cobrado la comisión de entrada pero la cohorte sólo se actualiza
+   * al cerrar, así que la diferencia incluye esa comisión hasta el cierre.
+   */
+  private async verifyRealCapitalIntegrity(
+    broker: any,
+    exchangeId: string,
+    asset: string,
+    toleranceUsd: number,
+    isStrict: boolean
+  ): Promise<CapitalIntegrityReport> {
+    const base = {
+      toleranceUsd,
+      exchange: exchangeId,
+      asset,
+      persistedAvailableUsd: null,
+      ledgerAvailableUsd: null,
+    };
+    const zeroDeltas = { brokerVsPersisted: 0, brokerVsLedger: 0, persistedVsLedger: 0, equityVsLedger: 0 };
+
+    let totalEquity: number;
+    let unrealizedPnl = 0;
+    try {
+      if (typeof broker.getAccountState === 'function') {
+        const state = await broker.getAccountState(asset);
+        totalEquity = Number(state?.totalEquity);
+        unrealizedPnl = Number(state?.unrealizedPnl || 0);
+      } else {
+        totalEquity = Number(await broker.getBalance(asset));
+      }
+    } catch (err: any) {
+      return {
+        ...base,
+        ok: false,
+        reasonCode: 'CAPITAL_RECONCILIATION_MISMATCH',
+        message: `Modo REAL: no se pudo leer la equity de ${exchangeId}: ${err.message || err}. Nuevas entradas bloqueadas.`,
+        brokerBalanceUsd: null,
+        persistedEquityUsd: null,
+        ledgerEquityUsd: null,
+        deltas: zeroDeltas,
+      };
+    }
+
+    if (!Number.isFinite(totalEquity) || totalEquity <= 0) {
+      return {
+        ...base,
+        ok: false,
+        reasonCode: 'CAPITAL_RECONCILIATION_MISMATCH',
+        message: `Modo REAL: equity de ${exchangeId} no disponible o no positiva (${totalEquity}). Nuevas entradas bloqueadas.`,
+        brokerBalanceUsd: Number.isFinite(totalEquity) ? totalEquity : null,
+        persistedEquityUsd: null,
+        ledgerEquityUsd: null,
+        deltas: zeroDeltas,
+      };
+    }
+
+    const realizedEquity = Number((totalEquity - (Number.isFinite(unrealizedPnl) ? unrealizedPnl : 0)).toFixed(4));
+
+    let cohort: Awaited<ReturnType<typeof ExperimentCohortManager.getCohort>> = null;
+    try {
+      cohort = await ExperimentCohortManager.getCohort(ExperimentCohortManager.getActiveCohortId());
+    } catch {
+      cohort = null;
+    }
+
+    if (!cohort) {
+      if (!isStrict) {
+        return {
+          ...base,
+          ok: true,
+          reasonCode: null,
+          message: 'Sin cohorte persistida en entorno unitario offline.',
+          brokerBalanceUsd: realizedEquity,
+          persistedEquityUsd: null,
+          ledgerEquityUsd: null,
+          deltas: zeroDeltas,
+          skippedInOfflineUnitTest: true,
+        };
+      }
+      return {
+        ...base,
+        ok: false,
+        reasonCode: 'CAPITAL_RECONCILIATION_MISMATCH',
+        message: `Modo REAL: la cohorte activa '${ExperimentCohortManager.getActiveCohortId()}' no se pudo leer de PostgreSQL. Nuevas entradas bloqueadas.`,
+        brokerBalanceUsd: realizedEquity,
+        persistedEquityUsd: null,
+        ledgerEquityUsd: null,
+        deltas: zeroDeltas,
+      };
+    }
+
+    const cohortEquity = Number(cohort.currentEquityUsd);
+    const delta = Number((realizedEquity - cohortEquity).toFixed(4));
+    const ok = Math.abs(delta) <= toleranceUsd;
+
+    const report: CapitalIntegrityReport = {
+      ...base,
+      ok,
+      reasonCode: ok ? null : 'CAPITAL_RECONCILIATION_MISMATCH',
+      message: ok
+        ? `Modo REAL: equity realizada en ${exchangeId} ($${realizedEquity.toFixed(4)}) coincide con la cohorte ${cohort.cohortId} ($${cohortEquity.toFixed(4)}).`
+        : `Modo REAL: discrepancia de capital entre ${exchangeId} ($${realizedEquity.toFixed(4)}) y la cohorte ${cohort.cohortId} ` +
+          `en PostgreSQL ($${cohortEquity.toFixed(4)}): Δ=${delta.toFixed(4)} USD > tolerancia $${toleranceUsd.toFixed(2)}. Nuevas entradas bloqueadas.`,
+      brokerBalanceUsd: realizedEquity,
+      persistedEquityUsd: cohortEquity,
+      ledgerEquityUsd: cohortEquity,
+      deltas: { brokerVsPersisted: delta, brokerVsLedger: delta, persistedVsLedger: 0, equityVsLedger: delta },
+    };
+
+    if (!ok && Date.now() - this.lastRealMismatchAuditAt >= 10 * 60 * 1000) {
+      this.lastRealMismatchAuditAt = Date.now();
+      try {
+        await db.insert(auditLogs).values({
+          agentName: 'Reconciliation',
+          level: 'ERROR',
+          message: report.message,
+          payload: { exchange: exchangeId, cohortId: cohort.cohortId, realizedEquity, cohortEquity, delta, toleranceUsd },
+        });
+      } catch {}
+    }
+
+    return report;
+  }
+
   public async reconcileOnStartup(broker: any, symbol: string = 'BTC/USDT'): Promise<boolean> {
     const exchangeName = broker.nombreBroker || broker.exchangeId || 'exchange';
     const exchangeId = broker.exchangeId || 'kraken';

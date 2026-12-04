@@ -21,6 +21,7 @@ import { IExchangeBroker } from '../execution/brokers/types.ts';
 import { BrokerFactory } from '../execution/brokers/broker-factory.ts';
 import { ReconciliationEngine } from '../execution/reconciliation-engine.ts';
 import { PositionProtectionManager } from '../execution/protection/position-protection-manager.ts';
+import { PositionProtection } from '../execution/protection/types.ts';
 import { CooldownManager } from '../execution/cooldown-manager.ts';
 import { FlipGuard } from '../execution/flip-guard.ts';
 import { ExperimentCohortManager } from './experiment-cohort-manager.ts';
@@ -308,6 +309,117 @@ export class EngineScheduler {
   }
 
   /**
+   * Garantiza que una posición abierta tenga un Stop Loss real en el exchange.
+   * - Sin protección registrada o sin nivel/orden de SL: coloca SL (2×ATR) y TP (4.5×ATR) de emergencia.
+   * - Con nivel de SL pero orden verificada como desaparecida (modo real): vuelve a colocar el SL a ese nivel.
+   * Si falla, se reintenta en el siguiente ciclo; el monitor de software (checkTrigger) sigue como respaldo.
+   */
+  private async ensureExchangeStopLoss(
+    protection: PositionProtection | null,
+    currentPos: { size: number; entryPrice?: number; holdSide?: string },
+    marketPrice: number,
+    atr?: number
+  ): Promise<void> {
+    const protectionManager = PositionProtectionManager.getInstance();
+    const size = Math.abs(currentPos.size);
+    if (!(size > 0) || !(marketPrice > 0)) return;
+
+    const hasSlLevel = !!protection && protection.stopLoss > 0;
+    const hasSlOrder = !!protection?.slOrderId;
+    const isReal = typeof (this.broker as any).isReal === 'function' && (this.broker as any).isReal();
+
+    if (hasSlLevel && hasSlOrder) {
+      if (isReal && protection!.slStatus === 'CANCELLED') {
+        await this.logCycle(
+          'ERROR',
+          `[PROTECCIÓN] Orden de Stop Loss de ${this.symbol} no encontrada en el exchange. Re-colocando a $${protection!.stopLoss}.`
+        );
+        await protectionManager.syncStopLossToExchange(this.symbol, this.broker, size, { force: true });
+      }
+      return;
+    }
+
+    const broker: any = this.broker;
+    if (typeof broker.setupProtectiveOrders !== 'function') return;
+
+    const isLong = (currentPos.holdSide || '').toLowerCase() !== 'short';
+    const entry = currentPos.entryPrice && currentPos.entryPrice > 0 ? currentPos.entryPrice : marketPrice;
+    // Mismo criterio que RiskManager: ATR del TechnicalAnalyst o 1.5% del precio si no hay indicador.
+    const atrVal = atr && atr > 0 ? atr : marketPrice * 0.015;
+    // El SL se ancla al peor de (entrada, precio actual) para que no nazca ya cruzado.
+    const stopLoss = hasSlLevel
+      ? protection!.stopLoss
+      : isLong
+        ? Math.min(entry, marketPrice) - 2 * atrVal
+        : Math.max(entry, marketPrice) + 2 * atrVal;
+    const rawTp = isLong ? entry + 4.5 * atrVal : entry - 4.5 * atrVal;
+    const tpStillAhead = isLong ? rawTp > marketPrice : rawTp < marketPrice;
+    const takeProfit = protection && protection.takeProfit > 0 ? protection.takeProfit : tpStillAhead ? rawTp : 0;
+
+    await this.logCycle(
+      'ERROR',
+      `[PROTECCIÓN DE EMERGENCIA] Posición ${isLong ? 'LONG' : 'SHORT'} ${size} en ${this.symbol} sin Stop Loss en el exchange. ` +
+      `Colocando SL $${stopLoss.toFixed(2)}${takeProfit > 0 ? ` / TP $${takeProfit.toFixed(2)}` : ''}.`
+    );
+
+    const clientOid = `orphan_${Date.now()}`;
+    let result: any;
+    try {
+      result = await broker.setupProtectiveOrders({
+        symbol: this.symbol,
+        side: isLong ? 'BUY' : 'SELL',
+        contracts: size,
+        stopLoss,
+        takeProfit,
+        clientOid
+      });
+    } catch (err: any) {
+      await this.logCycle('ERROR', `[PROTECCIÓN DE EMERGENCIA] Fallo al colocar protección: ${err.message || err}. Reintento en el próximo ciclo.`);
+      return;
+    }
+
+    if (!result?.slOrderId) {
+      await this.logCycle(
+        'ERROR',
+        `[PROTECCIÓN DE EMERGENCIA] El exchange no aceptó el Stop Loss (${result?.error || 'sin detalle'}). Reintento en el próximo ciclo.`
+      );
+      return;
+    }
+
+    let positionId: number | string = protection?.positionId ?? clientOid;
+    if (!protection) {
+      try {
+        const exchangeId = broker.exchangeId || 'kraken';
+        const rows = await db
+          .select()
+          .from(positions)
+          .where(and(eq(positions.symbol, this.symbol), eq(positions.exchange, exchangeId), eq(positions.status, 'OPEN')))
+          .limit(1);
+        if (rows.length > 0) positionId = rows[0].id;
+      } catch {}
+    }
+
+    await protectionManager.registerProtection({
+      positionId,
+      exchange: broker.exchangeId || 'kraken',
+      symbol: this.symbol,
+      side: isLong ? 'LONG' : 'SHORT',
+      entryPrice: entry,
+      stopLoss: Number(stopLoss.toFixed(2)),
+      takeProfit: Number(takeProfit.toFixed(2)),
+      calculationMethod: 'ATR_DYNAMIC',
+      timestamp: protection?.timestamp ?? Date.now(),
+      status: result.status,
+      lastValidated: Date.now(),
+      slOrderId: result.slOrderId,
+      tpOrderId: result.tpOrderId,
+      ladderStage: protection?.ladderStage,
+      initialStopLoss: protection?.initialStopLoss,
+      inferredProfitLock: protection?.inferredProfitLock
+    });
+  }
+
+  /**
    * Un ciclo completo: dato de mercado -> agentes -> decisión -> despacho de orden si procede.
    */
   private async runCycle(): Promise<void> {
@@ -339,6 +451,11 @@ export class EngineScheduler {
           // Evaluación P3 del Ladder de Parciales, Breakeven + Fees, Chandelier Trailing y Time-Stop 90m
           const prevSnap = this.blackboard.getSnapshot(this.symbol, this.timeframe);
           const currentAtr = prevSnap.assessments['TechnicalAnalyst']?.value?.data?.indicadores?.atr;
+
+          // Red de seguridad: posición en el exchange sin Stop Loss real (Post-Only ejecutada tras declararse
+          // cancelada, posición recuperada al arrancar, o SL desaparecido). Se coloca protección inmediata.
+          await this.ensureExchangeStopLoss(protection, currentPos, marketTick.price, currentAtr);
+
           const ladder = protectionManager.evaluateLadderStep(
             this.symbol,
             marketTick.price,
@@ -406,14 +523,17 @@ export class EngineScheduler {
                   ? Math.max(0.0001, Number((Math.abs(currentPos.size) - partialSize).toFixed(4)))
                   : Math.max(1, currentPos.size - partialSize);
                 await protectionManager.updateStopLoss(this.symbol, ladder.newStopLoss, ladder.stage, remContracts);
+                await protectionManager.syncStopLossToExchange(this.symbol, this.broker, remContracts);
                 await this.logCycle('INFO', `[P3 LADDER ${ladder.action}] ${ladder.reason}`);
               }
             } else if (ladder.newStopLoss) {
               await protectionManager.updateStopLoss(this.symbol, ladder.newStopLoss, ladder.stage);
+              await protectionManager.syncStopLossToExchange(this.symbol, this.broker, currentPos.size);
               await this.logCycle('INFO', `[P3 LADDER ${ladder.action}] ${ladder.reason}`);
             }
           } else if (ladder.action === 'CHANDELIER_TRAIL' && ladder.newStopLoss) {
             await protectionManager.updateStopLoss(this.symbol, ladder.newStopLoss, ladder.stage);
+            await protectionManager.syncStopLossToExchange(this.symbol, this.broker, currentPos.size);
             console.log(`[EngineScheduler] [P3 CHANDELIER] ${ladder.reason}`);
           }
 

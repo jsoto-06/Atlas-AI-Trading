@@ -47,6 +47,10 @@ export interface PositionProtection {
   highestPriceSinceEntry?: number;
   lowestPriceSinceEntry?: number;
   maxFavorableR?: number;
+  /** Último nivel de Stop Loss confirmado en el exchange (puede diferir de stopLoss hasta sincronizar). */
+  exchangeStopLoss?: number;
+  /** SL recuperado de DB ya situado en zona de ganancia (breakeven/trailing previo al reinicio). */
+  inferredProfitLock?: boolean;
 }
 
 export interface ProtectiveOrderRequest {

@@ -1043,18 +1043,11 @@ export class KrakenFuturesBroker extends BaseBroker {
         // Verificación de salvaguarda final contra /fills antes de declarar timeout
         if (finalStatus === 'placed') {
           try {
-            const fillsRes = await this.sendSignedRequest('GET', '/fills');
-            const fill = fillsRes?.fills?.find(
-              (f: any) => (clientOrderId && f.cliOrdId === clientOrderId) || (orderId && f.order_id === orderId)
-            );
+            const fill = await this.findFillsForOrder(clientOrderId, orderId);
             if (fill) {
               finalStatus = 'filled';
-              if (fill.price && parseFloat(fill.price) > 0) {
-                priceExecuted = parseFloat(fill.price);
-              }
-              if (fill.size && parseFloat(fill.size) > 0) {
-                sizeExecuted = parseFloat(fill.size);
-              }
+              priceExecuted = fill.avgPrice;
+              sizeExecuted = fill.size;
             }
           } catch (fillErr: any) {
             console.warn(`[KrakenFuturesBroker] Error en verificación de salvaguarda de fills: ${fillErr.message}`);
@@ -1062,8 +1055,53 @@ export class KrakenFuturesBroker extends BaseBroker {
         }
 
         if (finalStatus === 'placed') {
-          await this.cancelIndividualOrder(request.simbolo, orderId || clientOrderId);
-          console.warn(`[KrakenFuturesBroker] [REAL POST-ONLY TIMEOUT] Orden ${clientOrderId} no se llenó en ventana de espera; cancelada de forma segura.`);
+          // Kraken responde result=success también cuando la orden ya no existe (notFound/filled), así que el resultado
+          // de la cancelación NO prueba que no hubo ejecución. Siempre se re-verifica /fills tras cancelar: una orden
+          // que se llenó entre el último sondeo y la cancelación debe tratarse como ejecutada y recibir SL/TP.
+          const cancelOutcome = await this.cancelOrderDetailed(orderId || clientOrderId, clientOrderId);
+          const recheckAttempts = cancelOutcome === 'CANCELLED' ? 1 : 3;
+          let lateFill: { size: number; avgPrice: number } | null = null;
+          for (let attempt = 0; attempt < recheckAttempts; attempt++) {
+            try {
+              lateFill = await this.findFillsForOrder(clientOrderId, orderId);
+            } catch (fillErr: any) {
+              console.warn(`[KrakenFuturesBroker] Error al re-verificar fills tras cancelar ${clientOrderId}: ${fillErr.message}`);
+            }
+            if (lateFill) break;
+            if (attempt < recheckAttempts - 1) {
+              await new Promise((r) => setTimeout(r, pollDelayMs));
+            }
+          }
+
+          if (lateFill) {
+            console.warn(
+              `[KrakenFuturesBroker] [REAL POST-ONLY LATE FILL] Orden ${clientOrderId} se ejecutó antes de la cancelación ` +
+              `(${lateFill.size} @ $${lateFill.avgPrice}, cancelación=${cancelOutcome}). Se trata como ejecutada para colocar protecciones.`
+            );
+            finalStatus = 'filled';
+            priceExecuted = lateFill.avgPrice;
+            sizeExecuted = lateFill.size;
+          } else if (cancelOutcome !== 'CANCELLED') {
+            console.error(
+              `[KrakenFuturesBroker] [REAL POST-ONLY CANCEL UNCONFIRMED] Orden ${clientOrderId}: cancelación=${cancelOutcome} y sin fill visible. ` +
+              `Estado incierto; el monitor de protección del motor cubrirá cualquier posición huérfana.`
+            );
+            return {
+              exitoso: false,
+              orderId,
+              clientOrderId,
+              executionMode: 'MAKER',
+              isMaker: false,
+              mensajeRespuesta: `Orden Post-Only en estado incierto (cancelación=${cancelOutcome}, sin fill visible). Verificación de posición pendiente.`,
+              timestamp: Date.now(),
+              error: 'POST_ONLY_CANCEL_UNCONFIRMED',
+              reintentosRealizados: 0
+            };
+          }
+        }
+
+        if (finalStatus === 'placed') {
+          console.warn(`[KrakenFuturesBroker] [REAL POST-ONLY TIMEOUT] Orden ${clientOrderId} no se llenó en ventana de espera; cancelación confirmada y sin fills.`);
           return {
             exitoso: false,
             orderId,
@@ -1855,19 +1893,14 @@ export class KrakenFuturesBroker extends BaseBroker {
     // 1. Colocar orden Stop-Limit reduce-only en Kraken Futures (offset contra slippage extremo)
     if (snappedStopLoss > 0) {
       try {
-        const slPayload: Record<string, any> = {
-          orderType: 'stp',
-          symbol: mappedSymbol,
-          side: oppositeSide,
-          size: realContractCount,
-          stopPrice: snappedStopLoss,
-          reduceOnly: true,
-          triggerSignal: 'mark',
-          cliOrdId: slClientOid
-        };
-        if (slOrderType === 'STOP_LIMIT' && snappedSlLimit) {
-          slPayload.limitPrice = snappedSlLimit;
-        }
+        const slPayload = this.buildRealStopLossPayload(
+          mappedSymbol,
+          oppositeSide,
+          realContractCount,
+          snappedStopLoss,
+          slClientOid,
+          slOrderType === 'STOP_LIMIT' ? snappedSlLimit : undefined
+        );
         console.log(`[KrakenFuturesBroker] [REAL] Enviando Stop-Limit reduce-only a Kraken Futures:`, JSON.stringify(slPayload));
         const res = await this.sendSignedRequest('POST', '/sendorder', slPayload);
         if (!res?.sendStatus || (res.sendStatus.status !== 'placed' && res.sendStatus.status !== 'filled')) {
@@ -1941,6 +1974,218 @@ export class KrakenFuturesBroker extends BaseBroker {
    * Cancela una orden individual en Kraken Futures mediante su order_id o cliOrdId.
    * Evita tocar órdenes manuales u órdenes de otras estrategias.
    */
+  /**
+   * Payload de Stop reduce-only para Kraken Futures (compartido por la colocación inicial y el reemplazo del SL).
+   */
+  private buildRealStopLossPayload(
+    mappedSymbol: string,
+    oppositeSide: 'buy' | 'sell',
+    size: number,
+    stopPrice: number,
+    cliOrdId: string,
+    limitPrice?: number
+  ): Record<string, any> {
+    const payload: Record<string, any> = {
+      orderType: 'stp',
+      symbol: mappedSymbol,
+      side: oppositeSide,
+      size,
+      stopPrice,
+      reduceOnly: true,
+      triggerSignal: 'mark',
+      cliOrdId: cliOrdId.substring(0, 100)
+    };
+    if (limitPrice && limitPrice > 0) {
+      payload.limitPrice = limitPrice;
+    }
+    return payload;
+  }
+
+  /**
+   * Suma todos los fills de Kraken asociados a una orden (por cliOrdId u order_id).
+   * Devuelve null si no hay ninguno. Lanza excepción si /fills no responde.
+   */
+  private async findFillsForOrder(
+    clientOrderId?: string,
+    orderId?: string
+  ): Promise<{ size: number; avgPrice: number } | null> {
+    const fillsRes = await this.sendSignedRequest('GET', '/fills');
+    const matches: any[] = (fillsRes?.fills || []).filter(
+      (f: any) =>
+        (clientOrderId && f.cliOrdId === clientOrderId) ||
+        (orderId && f.order_id === orderId)
+    );
+    if (matches.length === 0) return null;
+
+    let size = 0;
+    let notional = 0;
+    for (const f of matches) {
+      const s = parseFloat(f.size || '0');
+      const p = parseFloat(f.price || '0');
+      if (s > 0 && p > 0) {
+        size += s;
+        notional += s * p;
+      }
+    }
+    if (size <= 0) return null;
+    return { size: Number(size.toFixed(8)), avgPrice: Number((notional / size).toFixed(2)) };
+  }
+
+  /**
+   * Cancela una orden y devuelve el resultado real informado por Kraken (cancelStatus.status),
+   * en lugar de asumir éxito con result=success.
+   */
+  private async cancelOrderDetailed(
+    orderIdOrClientOid: string,
+    fallbackClientOid?: string
+  ): Promise<'CANCELLED' | 'NOT_FOUND' | 'FILLED' | 'FAILED'> {
+    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(orderIdOrClientOid);
+    const payload: Record<string, string> = isUuid
+      ? { order_id: orderIdOrClientOid }
+      : { cliOrdId: (fallbackClientOid || orderIdOrClientOid).substring(0, 100) };
+    try {
+      const res = await this.sendSignedRequest('POST', '/cancelorder', payload);
+      const status = String(res?.cancelStatus?.status || res?.sendStatus?.status || res?.status || '').toLowerCase();
+      if (status === 'cancelled') return 'CANCELLED';
+      if (status === 'filled') return 'FILLED';
+      if (status === 'notfound' || status === 'alreadycancelled') return 'NOT_FOUND';
+      console.warn(`[KrakenFuturesBroker] Respuesta de cancelación no concluyente para ${orderIdOrClientOid}: ${JSON.stringify(res)}`);
+      return 'FAILED';
+    } catch (err: any) {
+      const msg = String(err?.message || err);
+      if (msg.includes('notFound') || msg.includes('order_not_found')) return 'NOT_FOUND';
+      console.error(`[KrakenFuturesBroker] Error al cancelar ${orderIdOrClientOid}: ${msg}`);
+      return 'FAILED';
+    }
+  }
+
+  /**
+   * Lista las órdenes abiertas (incluidas las stop/take-profit pendientes de disparo).
+   * Lanza excepción si la consulta falla, para que el llamador no confunda error de red con "sin órdenes".
+   */
+  public async getOpenOrders(symbol?: string): Promise<Array<{
+    orderId: string;
+    cliOrdId?: string;
+    symbol: string;
+    side?: string;
+    orderType?: string;
+    status?: string;
+    stopPrice?: number;
+    limitPrice?: number;
+    reduceOnly?: boolean;
+  }>> {
+    const mappedSymbol = symbol ? mapKrakenSymbol(symbol).toUpperCase() : undefined;
+
+    if (!this.isReal()) {
+      return Array.from(this.simOrders.values())
+        .filter((o: any) => String(o.status || 'open').toLowerCase() === 'open')
+        .filter((o: any) => !mappedSymbol || String(o.symbol || '').toUpperCase() === mappedSymbol)
+        .map((o: any) => ({
+          orderId: o.orderId,
+          cliOrdId: o.cliOrdId,
+          symbol: o.symbol,
+          orderType: o.orderType,
+          status: 'open',
+          stopPrice: o.price !== undefined ? parseFloat(o.price) : undefined,
+          limitPrice: o.limitPrice !== undefined ? parseFloat(o.limitPrice) : undefined,
+          reduceOnly: o.reduceOnly
+        }));
+    }
+
+    const res = await this.sendSignedRequest('GET', '/openorders');
+    if (!res || !Array.isArray(res.openOrders)) {
+      throw new Error('Respuesta de Kraken /openorders malformada o sin campo openOrders');
+    }
+    return res.openOrders
+      .filter((o: any) => !mappedSymbol || String(o.symbol || '').toUpperCase() === mappedSymbol)
+      .map((o: any) => ({
+        orderId: o.order_id,
+        cliOrdId: o.cliOrdId,
+        symbol: o.symbol,
+        side: o.side,
+        orderType: o.orderType,
+        status: o.status,
+        stopPrice: o.stopPrice !== undefined ? parseFloat(o.stopPrice) : undefined,
+        limitPrice: o.limitPrice !== undefined ? parseFloat(o.limitPrice) : undefined,
+        reduceOnly: o.reduceOnly
+      }));
+  }
+
+  /**
+   * Mueve el Stop Loss en el exchange: primero coloca el nuevo stop reduce-only y, sólo si Kraken lo acepta,
+   * cancela el anterior. Así nunca hay un intervalo sin stop. Si la colocación falla, el stop anterior se conserva.
+   */
+  public async replaceStopLossOrder(params: {
+    symbol: string;
+    side: 'LONG' | 'SHORT';
+    size: number;
+    newStopLoss: number;
+    oldSlOrderId?: string;
+    clientOidBase: string;
+  }): Promise<{ success: boolean; slOrderId?: string; stopPrice?: number; oldCancelled?: boolean; error?: string }> {
+    const mappedSymbol = mapKrakenSymbol(params.symbol);
+    const oppositeSide: 'buy' | 'sell' = params.side === 'LONG' ? 'sell' : 'buy';
+    const newCliOrdId = `sl_${params.clientOidBase}_r${Date.now()}`.substring(0, 100);
+    const rawLimit = oppositeSide === 'sell'
+      ? params.newStopLoss * (1 - KrakenFuturesBroker.SL_STOP_LIMIT_OFFSET_PCT)
+      : params.newStopLoss * (1 + KrakenFuturesBroker.SL_STOP_LIMIT_OFFSET_PCT);
+
+    if (!this.isReal()) {
+      const slOrderId = `sl_sim_${params.clientOidBase}_r${Date.now()}`;
+      this.simOrders.set(slOrderId, {
+        orderId: slOrderId,
+        cliOrdId: newCliOrdId,
+        symbol: mappedSymbol,
+        status: 'open',
+        orderType: 'STOP_LIMIT',
+        price: params.newStopLoss.toString(),
+        limitPrice: Number(rawLimit.toFixed(2)).toString(),
+        size: params.size.toString()
+      });
+      if (params.oldSlOrderId) {
+        this.simOrders.delete(params.oldSlOrderId);
+      }
+      const simPos = this.simPositions.get(mappedSymbol);
+      if (simPos) {
+        simPos.stopLoss = params.newStopLoss;
+        simPos.slOrderId = slOrderId;
+      }
+      return { success: true, slOrderId, stopPrice: params.newStopLoss, oldCancelled: true };
+    }
+
+    const size = formatKrakenRealOrderSize(params.symbol, params.size, params.newStopLoss, params.size > 0 && params.size < 1);
+    const stopPrice = formatKrakenRealPrice(params.symbol, params.newStopLoss);
+    const limitPrice = formatKrakenRealPrice(params.symbol, rawLimit);
+    const payload = this.buildRealStopLossPayload(mappedSymbol, oppositeSide, size, stopPrice, newCliOrdId, limitPrice);
+
+    let slOrderId: string | undefined;
+    try {
+      console.log(`[KrakenFuturesBroker] [REAL] Reemplazando Stop Loss en Kraken (nuevo stop primero):`, JSON.stringify(payload));
+      const res = await this.sendSignedRequest('POST', '/sendorder', payload);
+      const st = res?.sendStatus?.status;
+      if (st !== 'placed' && st !== 'filled') {
+        return { success: false, error: `Nuevo Stop Loss rechazado por Kraken: ${st || 'SIN_RESPUESTA'}` };
+      }
+      slOrderId = res.sendStatus.order_id || newCliOrdId;
+    } catch (err: any) {
+      return { success: false, error: `Fallo al enviar nuevo Stop Loss: ${err.message || err}` };
+    }
+
+    let oldCancelled = true;
+    if (params.oldSlOrderId) {
+      const outcome = await this.cancelOrderDetailed(params.oldSlOrderId);
+      oldCancelled = outcome === 'CANCELLED' || outcome === 'NOT_FOUND';
+      if (!oldCancelled) {
+        console.warn(
+          `[KrakenFuturesBroker] Stop Loss anterior ${params.oldSlOrderId} no se pudo cancelar (${outcome}). ` +
+          `Queda un stop reduce-only adicional; no puede abrir posición contraria.`
+        );
+      }
+    }
+
+    return { success: true, slOrderId, stopPrice, oldCancelled };
+  }
+
   public async cancelIndividualOrder(symbol: string, orderIdOrClientOid: string): Promise<boolean> {
     const isReal = this.isReal();
 
