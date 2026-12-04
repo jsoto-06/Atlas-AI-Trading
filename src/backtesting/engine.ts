@@ -79,7 +79,7 @@ export class BacktestEngine {
     const makerFeeRate = splitFees ? (config.maker_fee_rate as number) : feeRate;
     const takerFeeRate = splitFees ? (config.taker_fee_rate as number) : feeRate;
     const liveExitRules = config.live_exit_rules !== false;
-    const TIME_STOP_MS = 90 * 60 * 1000;
+    const TIME_STOP_MS = (config.time_stop_minutes ?? 90) * 60 * 1000; // 0 = sin time-stop
     const candleMs = candles.length > 1 ? Math.max(1, candles[1].timestamp - candles[0].timestamp) : 15 * 60 * 1000;
 
     let balance = config.initial_balance;
@@ -281,7 +281,7 @@ export class BacktestEngine {
 
             // T: time-stop a los 90 min si nunca alcanzó +0.5R (cierre a mercado al cierre de la vela).
             const heldMs = candleTime + candleMs - entryTime;
-            if (heldMs >= TIME_STOP_MS && openPosition.maxFavorableR < 0.5) {
+            if (TIME_STOP_MS > 0 && heldMs >= TIME_STOP_MS && openPosition.maxFavorableR < 0.5) {
               exitPrice = side === 'BUY' ? closePrice * (1 - slippageFactor) : closePrice * (1 + slippageFactor);
               exitReason = 'TIME_STOP_90M';
               closedThisCandle = true;
@@ -379,13 +379,22 @@ export class BacktestEngine {
           const finalDecision = supervisorAssessment?.value?.data?.final_decision;
 
           if (riskOutput.safe_to_operate && (finalDecision === 'BUY' || finalDecision === 'SELL')) {
-            const rawSize = riskOutput.max_position_size || (balance * 0.1 * leverage);
-            const baseAccountSize = 10000;
-            // Si rawSize es superior o igual a balance * leverage (como en tests con sizing explícito), mantenerlo.
-            // De lo contrario, escalar proporcionalmente al saldo real del backtest.
-            let maxSizeUsd = (rawSize / baseAccountSize) * balance;
-            if (rawSize >= balance * leverage) {
-              maxSizeUsd = rawSize;
+            const slLevel = riskOutput.calculated_stop_loss;
+            const slPct = slLevel && closePrice > 0 ? Math.abs(closePrice - slLevel) / closePrice : 0;
+            let maxSizeUsd: number;
+            if (riskOutput.kelly_fraction > 0 && slPct > 0) {
+              // Tamaño a partir de la fracción de riesgo aprobada y el saldo REAL simulado (mismo criterio que
+              // el RiskManager en vivo). Antes se dimensionaba con una cuenta supuesta de $10,000 y se reescalaba,
+              // lo que hacía que con otro capital se rechazaran señales por margen de forma sesgada.
+              maxSizeUsd = (Math.max(0, balance) * riskOutput.kelly_fraction) / slPct;
+            } else {
+              // Salida de riesgo sin fracción (p. ej. tests con tamaño explícito): comportamiento anterior.
+              const rawSize = riskOutput.max_position_size || (balance * 0.1 * leverage);
+              const baseAccountSize = 10000;
+              maxSizeUsd = (rawSize / baseAccountSize) * balance;
+              if (rawSize >= balance * leverage) {
+                maxSizeUsd = rawSize;
+              }
             }
 
             pendingSignalForNextOpen = {

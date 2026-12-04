@@ -29,11 +29,13 @@ export interface CooldownStatus {
   cooldownExpiresAt: number | null;
   remainingMs: number;
   remainingSeconds: number;
+  /** true si no hay registro en memoria y PostgreSQL no respondió: el estado real es desconocido. */
+  unverified?: boolean;
 }
 
 export interface SignalValidationResult {
   allowed: boolean;
-  reasonCode: 'OK' | 'COOLDOWN_ACTIVE' | 'STALE_PRE_COOLDOWN_SIGNAL' | 'STALE_SIGNAL_EXPIRED';
+  reasonCode: 'OK' | 'COOLDOWN_ACTIVE' | 'COOLDOWN_UNVERIFIABLE' | 'STALE_PRE_COOLDOWN_SIGNAL' | 'STALE_SIGNAL_EXPIRED';
   message: string;
   cooldownStatus: CooldownStatus;
 }
@@ -236,6 +238,7 @@ export class CooldownManager {
     now: number = Date.now()
   ): Promise<CooldownStatus> {
     const key = this.makeKey(exchange, symbol);
+    let unverified = false;
     if (!this.records.has(key)) {
       try {
         const rows = await db
@@ -265,11 +268,14 @@ export class CooldownManager {
             });
           }
         }
-      } catch {
-        // Fallback silencioso a memoria si DB no está disponible en pruebas
+      } catch (err: any) {
+        // Tras un reinicio la memoria está vacía: sin PostgreSQL no se puede saber si hay un cooldown en curso.
+        unverified = true;
+        console.warn(`[CooldownManager] No se pudo verificar el cooldown de ${symbol} en PostgreSQL: ${err?.message || err}`);
       }
     }
-    return this.getCooldownStatus(exchange, symbol, now);
+    const status = this.getCooldownStatus(exchange, symbol, now);
+    return unverified ? { ...status, unverified: true } : status;
   }
 
   /**
@@ -336,6 +342,17 @@ export class CooldownManager {
     const now = params.now ?? Date.now();
     const maxAge = params.maxSignalAgeMs ?? CooldownManager.DEFAULT_MAX_SIGNAL_AGE_MS;
     const status = await this.getCooldownStatusAsync(params.exchange, params.symbol, now);
+
+    // Fail-closed: si el cooldown no se puede verificar, no se abre posición (salvo en tests unitarios sin DB).
+    const failClosed = process.env.NODE_ENV !== 'test' || process.env.STRICT_DB_PERSISTENCE === 'true';
+    if (status.unverified && failClosed) {
+      return {
+        allowed: false,
+        reasonCode: 'COOLDOWN_UNVERIFIABLE',
+        message: `No se pudo verificar en PostgreSQL si hay un cooldown activo para ${status.symbol}. Entrada bloqueada por seguridad.`,
+        cooldownStatus: status,
+      };
+    }
 
     if (status.active) {
       return {

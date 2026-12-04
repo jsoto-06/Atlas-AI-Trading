@@ -384,11 +384,17 @@ export class BitgetMarketDataProvider extends BaseMarketDataProvider {
     let allCandles: UnifiedCandle[] = [];
     let currentEnd = endTime;
     let page = 0;
+    // /candles sólo cubre el pasado reciente (~30 días en 15m). Cuando deja de devolver velas antes de
+    // cubrir el rango, se continúa con /history-candles (200 velas por página) desde ese punto hacia atrás.
+    let useHistory = false;
+    const MAX_PAGES = 300;
 
-    while (currentEnd > startTime && page < 20) {
+    while (currentEnd > startTime && page < MAX_PAGES) {
       page++;
-      const chunkStart = Math.max(startTime, currentEnd - (1000 * granularityMs));
-      const url = `https://api.bitget.com/api/v2/mix/market/candles?symbol=${candleSymbol}&productType=${productType}&granularity=${granularity}&startTime=${chunkStart}&endTime=${currentEnd}&limit=1000`;
+      const pageSize = useHistory ? 200 : 1000;
+      const chunkStart = Math.max(startTime, currentEnd - (pageSize * granularityMs));
+      const endpoint = useHistory ? 'history-candles' : 'candles';
+      const url = `https://api.bitget.com/api/v2/mix/market/${endpoint}?symbol=${candleSymbol}&productType=${productType}&granularity=${granularity}&startTime=${chunkStart}&endTime=${currentEnd}&limit=${pageSize}`;
 
       let res: Response;
       try {
@@ -402,14 +408,9 @@ export class BitgetMarketDataProvider extends BaseMarketDataProvider {
       }
 
       const json = await res.json();
-      if (json.code !== '00000' || !Array.isArray(json.data) || json.data.length === 0) {
-        if (allCandles.length === 0) {
-          throw new Error(`BACKTEST_DATA_ERROR: Respuesta vacía o errónea de Bitget API (${json.msg || 'sin datos'}).`);
-        }
-        break;
-      }
+      const rows = json.code === '00000' && Array.isArray(json.data) ? json.data : [];
 
-      const pageCandles: UnifiedCandle[] = json.data.map((item: any[]) => ({
+      const pageCandles: UnifiedCandle[] = rows.map((item: any[]) => ({
         timestamp: parseInt(item[0], 10),
         open: parseFloat(item[1]),
         high: parseFloat(item[2]),
@@ -419,6 +420,13 @@ export class BitgetMarketDataProvider extends BaseMarketDataProvider {
       })).filter((c: UnifiedCandle) => c.timestamp >= startTime && c.timestamp <= endTime);
 
       if (pageCandles.length === 0) {
+        if (!useHistory && json.code === '00000') {
+          useHistory = true; // /candles agotado: seguir con el histórico
+          continue;
+        }
+        if (allCandles.length === 0) {
+          throw new Error(`BACKTEST_DATA_ERROR: Respuesta vacía o errónea de Bitget API (${json.msg || 'sin datos'}).`);
+        }
         break;
       }
 

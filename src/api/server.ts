@@ -6,6 +6,7 @@
 import fastify, { FastifyInstance } from 'fastify';
 import cors from '@fastify/cors';
 import { telemetryRoutes } from './routes/telemetry.ts';
+import { runRuntimeMigrations } from '../db/migrations.ts';
 import { engineRoutes } from './routes/engine.ts';
 import { db } from '../db/index.ts';
 import { sql } from 'drizzle-orm';
@@ -135,6 +136,15 @@ export class TelemetryServer {
     if (this.isRunning) {
       this.app.log.warn(`El servidor de telemetría ya se encuentra en ejecución.`);
       return;
+    }
+
+    // Migraciones de esquema idempotentes antes de aceptar peticiones (y antes de que el motor lea `positions`).
+    const migrations = await runRuntimeMigrations();
+    if (migrations.failed.length > 0) {
+      // Sin DB el motor ya es fail-closed; se registra y se continúa para que /health informe del problema.
+      this.app.log.error(`Migraciones de esquema fallidas: ${migrations.failed.map((f) => `${f.id} (${f.error})`).join('; ')}`);
+    } else {
+      this.app.log.info(`Migraciones de esquema verificadas: ${migrations.applied.join(', ')}`);
     }
 
     try {

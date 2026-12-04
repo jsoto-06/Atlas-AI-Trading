@@ -149,26 +149,19 @@ describe('Kraken Futures REAL micro-account sizing & protections ($20 account)',
     expect(validated?.status).toBe('PROTECTED');
   });
 
-  it('getOrderByClientOid parses array response { orders: [...] } from Kraken /orders/status', async () => {
+  it('getOrderByClientOid reports a resting order from /openorders (not filled)', async () => {
     process.env.KRAKEN_MODO_REAL = 'true';
     process.env.KRAKEN_API_KEY = 'real_key';
     process.env.KRAKEN_API_SECRET = Buffer.from('real_secret').toString('base64');
 
     const broker = new KrakenFuturesBroker();
     vi.spyOn(broker as any, 'sendSignedRequest').mockImplementation(async (_m: string, endpoint: string) => {
-      if (endpoint === '/orders/status') {
+      if (endpoint === '/fills') return { result: 'success', fills: [] };
+      if (endpoint === '/openorders') {
         return {
           result: 'success',
-          orders: [
-            {
-              orderId: 'ord_real_123',
-              cliOrdId: 'atlas_test_client_oid',
-              symbol: 'PF_XBTUSD',
-              status: 'filled',
-              price: '58269',
-              avgPrice: '58269',
-              size: '0.0002'
-            }
+          openOrders: [
+            { order_id: 'ord_rest_123', cliOrdId: 'atlas_test_client_oid', symbol: 'PF_XBTUSD', side: 'sell', orderType: 'lmt', limitPrice: 58269, unfilledSize: 0.0002 }
           ]
         };
       }
@@ -177,44 +170,45 @@ describe('Kraken Futures REAL micro-account sizing & protections ($20 account)',
 
     const info = await broker.getOrderByClientOid('BTC/USDT', 'atlas_test_client_oid');
     expect(info).not.toBeNull();
-    expect(info?.state).toBe('filled');
-    expect(info?.priceAvg).toBe('58269');
-    expect(info?.size).toBe('0.0002');
+    expect(info?.state).toBe('open');
+    expect(info?.orderId).toBe('ord_rest_123');
   });
 
-  it('getOrderByClientOid falls back to /fills when /orders/status is empty', async () => {
+  it('getOrderByClientOid reports a filled order from /fills (aggregating partial fills)', async () => {
     process.env.KRAKEN_MODO_REAL = 'true';
     process.env.KRAKEN_API_KEY = 'real_key';
     process.env.KRAKEN_API_SECRET = Buffer.from('real_secret').toString('base64');
 
     const broker = new KrakenFuturesBroker();
     vi.spyOn(broker as any, 'sendSignedRequest').mockImplementation(async (_m: string, endpoint: string) => {
-      if (endpoint === '/orders/status') {
-        return { result: 'success', orders: [] };
-      }
       if (endpoint === '/fills') {
         return {
           result: 'success',
           fills: [
-            {
-              order_id: 'ord_fill_456',
-              cliOrdId: 'atlas_fill_fallback_oid',
-              symbol: 'PF_XBTUSD',
-              price: 58269,
-              size: 0.0002,
-              fillType: 'maker'
-            }
+            { order_id: 'ord_fill_456', cliOrdId: 'atlas_fill_oid', symbol: 'PF_XBTUSD', price: 58268, size: 0.0001, fillType: 'maker' },
+            { order_id: 'ord_fill_456', cliOrdId: 'atlas_fill_oid', symbol: 'PF_XBTUSD', price: 58270, size: 0.0001, fillType: 'maker' }
           ]
         };
       }
+      if (endpoint === '/openorders') return { result: 'success', openOrders: [] };
       return {};
     });
 
-    const info = await broker.getOrderByClientOid('BTC/USDT', 'atlas_fill_fallback_oid');
-    expect(info).not.toBeNull();
+    const info = await broker.getOrderByClientOid('BTC/USDT', 'atlas_fill_oid');
     expect(info?.state).toBe('filled');
+    expect(info?.orderId).toBe('ord_fill_456');
     expect(info?.priceAvg).toBe('58269');
     expect(info?.size).toBe('0.0002');
+  });
+
+  it('getOrderByClientOid propagates API errors instead of reporting "not found"', async () => {
+    process.env.KRAKEN_MODO_REAL = 'true';
+    process.env.KRAKEN_API_KEY = 'real_key';
+    process.env.KRAKEN_API_SECRET = Buffer.from('real_secret').toString('base64');
+
+    const broker = new KrakenFuturesBroker();
+    vi.spyOn(broker as any, 'sendSignedRequest').mockRejectedValue(new Error('Kraken Futures HTTP Error [502]'));
+    await expect(broker.getOrderByClientOid('BTC/USDT', 'x')).rejects.toThrow(/502/);
   });
 
   it('onPositionClosed with forcePurge=true purges stale memory protection even if SL/TP cancel reports already filled', async () => {

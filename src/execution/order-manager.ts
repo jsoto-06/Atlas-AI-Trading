@@ -330,14 +330,42 @@ export class OrderManager {
       
       // Consultar inmediatamente al exchange por si la orden llegó a procesarse
       try {
-        const checkResult = await this.broker.getOrderByClientOid(request.simbolo, order.clientOid);
+        let checkResult = await this.broker.getOrderByClientOid(request.simbolo, order.clientOid);
+        const stateOf = (r: any) => String(r?.state || r?.status || '').toLowerCase();
+
+        // Orden viva en el libro sin ejecutar: cancelarla para no dejar una entrada pendiente fuera de control,
+        // y volver a consultar por si se ejecutó durante la cancelación.
+        if (checkResult?.orderId && !['filled', 'partiallyfilled'].includes(stateOf(checkResult))) {
+          const brokerAny: any = this.broker;
+          if (typeof brokerAny.cancelIndividualOrder === 'function') {
+            await brokerAny.cancelIndividualOrder(request.simbolo, checkResult.orderId);
+          }
+          checkResult = await this.broker.getOrderByClientOid(request.simbolo, order.clientOid);
+          if (!checkResult || !['filled', 'partiallyfilled'].includes(stateOf(checkResult))) {
+            await this.updateOrderStatus(order.clientOid, 'CANCELED', checkResult?.orderId, 'Cancelada tras timeout de red: no se había ejecutado');
+            const cancelledRes: ExecutionResult = {
+              exitoso: false,
+              orderId: checkResult?.orderId,
+              clientOrderId: order.clientOid,
+              mensajeRespuesta: 'La orden llegó al exchange pero no se había ejecutado; cancelada tras el timeout de red.',
+              timestamp: Date.now(),
+              error: 'ORDER_CANCELLED_AFTER_TIMEOUT',
+              reintentosRealizados: 1
+            };
+            order.executionResult = cancelledRes;
+            return cancelledRes;
+          }
+        }
+
         if (checkResult && checkResult.orderId) {
-          console.log(`[OrderManager] Reconciliación post-timeout EXITOSA. Orden fue aceptada por el exchange [orderId: ${checkResult.orderId}]`);
+          console.log(`[OrderManager] Reconciliación post-timeout EXITOSA. Orden ejecutada en el exchange [orderId: ${checkResult.orderId}]`);
           await this.updateOrderStatus(order.clientOid, 'FILLED', checkResult.orderId);
           const recoveredRes: ExecutionResult = {
             exitoso: true,
             orderId: checkResult.orderId,
             clientOrderId: order.clientOid,
+            precioEjecutado: checkResult.priceAvg ? parseFloat(checkResult.priceAvg) : undefined,
+            tamanoEjecutado: checkResult.size ? parseFloat(checkResult.size) : undefined,
             mensajeRespuesta: `Orden procesada y recuperada del exchange tras timeout de red.`,
             timestamp: Date.now(),
             reintentosRealizados: 1
