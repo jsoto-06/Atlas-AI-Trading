@@ -170,7 +170,7 @@ export class OrderRouter {
               };
             }
             console.log(`[OrderRouter] [ROTACIÓN DE TENDENCIA] Señal contraria detectada (${ladoOrden} vs posición previa ${activeSide}). ${flipEval.reason}. Cerrando posición previa a mercado...`);
-            await this.broker.closePosition(simbolo);
+            await this.broker.closePosition(simbolo, 'SIGNAL_FLIP');
             let stillOpen = false;
             try {
               const remainingPos = await this.broker.getPosition(simbolo);

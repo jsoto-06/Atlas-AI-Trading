@@ -570,19 +570,21 @@ export class RiskManagerAgent extends BaseAgent {
                   .from(trades)
                   .where(tradeFilter);
 
-                if (closedUserTrades.length >= 20) {
-                  const wins = closedUserTrades.filter(t => (t.pnl ? parseFloat(t.pnl) : 0) > 0);
-                  const losses = closedUserTrades.filter(t => (t.pnl ? parseFloat(t.pnl) : 0) < 0);
-                  empiricalWinRate = wins.length / closedUserTrades.length;
+                // Una posición = un trade (las salidas parciales se suman a su posición).
+                const positionResults = ExperimentCohortManager.aggregateClosedTradesByPosition(closedUserTrades);
+                if (positionResults.length >= 20) {
+                  const wins = positionResults.filter(p => p.net > 0);
+                  const losses = positionResults.filter(p => p.net < 0);
+                  empiricalWinRate = wins.length / positionResults.length;
 
                   if (wins.length > 0 && losses.length > 0) {
-                    const avgWinNet = wins.reduce((s, t) => s + parseFloat(t.pnl || '0'), 0) / wins.length;
-                    const avgLossNet = losses.reduce((s, t) => s + Math.abs(parseFloat(t.pnl || '0')), 0) / losses.length;
+                    const avgWinNet = wins.reduce((s, p) => s + p.net, 0) / wins.length;
+                    const avgLossNet = losses.reduce((s, p) => s + Math.abs(p.net), 0) / losses.length;
                     if (avgLossNet > 0) {
                       observedNetPayoffRatio = Number((avgWinNet / avgLossNet).toFixed(4));
                     }
                   }
-                  console.log(`[RiskManagerAgent] Tasa de acierto empírica calculada en base a ${closedUserTrades.length} trades: ${(empiricalWinRate * 100).toFixed(2)}%`);
+                  console.log(`[RiskManagerAgent] Tasa de acierto empírica calculada en base a ${positionResults.length} posiciones (${closedUserTrades.length} salidas): ${(empiricalWinRate * 100).toFixed(2)}%`);
                 }
               }
             } catch {

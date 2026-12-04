@@ -173,7 +173,7 @@ export const engineRoutes: FastifyPluginAsync = async (fastify: FastifyInstance)
       const body = (request.body as any) || {};
       const symbol = body.symbol || 'BTC/USDT';
       const broker = BrokerFactory.getDefaultBroker();
-      const result = await broker.closePosition(symbol);
+      const result = await broker.closePosition(symbol, 'MANUAL_CLOSE');
 
       return reply.status(result.exitoso ? 200 : 400).send({
         exitoso: result.exitoso,

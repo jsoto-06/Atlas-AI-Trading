@@ -433,6 +433,7 @@ export class HyperliquidBroker extends BaseBroker {
               pnl: realizedPnl.toFixed(4),
               pnlPercentage: (existing.entryPrice > 0 ? (realizedPnl / (existing.entryPrice * closedSize)) * 100 * leverageToUse : 0).toFixed(2),
               closeReason: netSize <= 0.00001 ? 'NORMAL_CLOSE' : 'PARTIAL_CLOSE',
+              positionId: existing.id ?? null,
               cohortId,
               entryTime: new Date(existing.timestamp),
               exitTime: new Date()
@@ -460,6 +461,7 @@ export class HyperliquidBroker extends BaseBroker {
 
             await ExperimentCohortManager.recordTradeCloseTx(tx, {
               cohortId,
+              isPartial: netSize > 0.00001,
               netPnlUsd: realizedPnl,
               nominalUsd: closedNominal,
               feeUsd,

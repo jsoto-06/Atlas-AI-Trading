@@ -34,6 +34,12 @@ import { PositionProtectionManager } from '../protection/position-protection-man
 import { CooldownManager } from '../cooldown-manager.ts';
 import { PaperAccountLedger } from '../paper-account-ledger.ts';
 import { ExperimentCohortManager } from '../../core/experiment-cohort-manager.ts';
+import {
+  PositionFillSummary,
+  aggregateFills,
+  inferExitReason,
+  computeCloseAccounting,
+} from '../close-accounting.ts';
 
 interface SimulatedPosition {
   id?: number;
@@ -614,6 +620,8 @@ export class KrakenFuturesBroker extends BaseBroker {
                 netPnlUsd: netPnl,
                 nominalUsd: closedNominal,
                 feeUsd: feeUSD,
+                isPartial: !isFullClose,
+                positionNetPnlUsd: isFullClose ? Number(existing.realizedPnl || 0) + netPnl : undefined,
               });
             });
           } catch (err: any) {
@@ -1566,7 +1574,156 @@ export class KrakenFuturesBroker extends BaseBroker {
   /**
    * Cierra de forma inmediata cualquier posición abierta para un símbolo en Kraken Futures.
    */
-  public async closePosition(symbol: string): Promise<ExecutionResult> {
+  /**
+   * Precio de salida estimado de una orden a mercado: media de los eventos EXECUTION de la respuesta
+   * o, si no vienen, el precio de mercado actual. Sólo se usa si los fills reales no están disponibles.
+   */
+  private async estimateMarketExitPrice(symbol: string, sendRes: any): Promise<number> {
+    const events: any[] = Array.isArray(sendRes?.sendStatus?.orderEvents) ? sendRes.sendStatus.orderEvents : [];
+    const execs = events.filter((ev) => String(ev?.type || '').toUpperCase() === 'EXECUTION');
+    const qty = execs.reduce((s, ev) => s + Number(ev.amount || 0), 0);
+    if (qty > 0) {
+      const notional = execs.reduce((s, ev) => s + Number(ev.amount || 0) * Number(ev.price || 0), 0);
+      if (notional > 0) return notional / qty;
+    }
+    const reported = parseFloat(sendRes?.sendStatus?.price || '');
+    if (reported > 0) return reported;
+    return this.getMarketPrice(symbol);
+  }
+
+  /**
+   * Registra en PostgreSQL el cierre de las posiciones OPEN de un símbolo en modo REAL, calculando el PnL con los
+   * fills reales de Kraken (entrada + todas las salidas). Si los fills aún no reflejan la salida completa, reintenta
+   * brevemente y, en último caso, usa la estimación de respaldo marcada como tal en los logs.
+   * Devuelve el número de posiciones cerradas.
+   */
+  public async persistRealClose(
+    symbol: string,
+    opts: {
+      closeReason: string;
+      fallbackExitPrice: number;
+      fallbackExitFeeRate: number;
+      protectiveIds?: { slOrderId?: string | null; tpOrderId?: string | null };
+      /** Cierre detectado a posteriori: usar el motivo deducido de la orden que cerró (cliOrdId) si existe. */
+      preferInferredReason?: boolean;
+      onTx?: (tx: any, info: { positionId: number; netPnl: number; closeReason: string }) => Promise<void>;
+    }
+  ): Promise<number> {
+    const openRows = await db
+      .select()
+      .from(positions)
+      .where(and(eq(positions.symbol, symbol), eq(positions.exchange, 'kraken'), eq(positions.status, 'OPEN')));
+    if (openRows.length === 0) return 0;
+
+    const activeCohortId = ExperimentCohortManager.getActiveCohortId();
+    const retryDelayMs = process.env.NODE_ENV === 'test' ? 1 : 1000;
+
+    for (const openPos of openRows) {
+      const side = String(openPos.side || '').toUpperCase() === 'SHORT' ? 'SHORT' : 'LONG';
+      const entryPrice = Number(openPos.entryPrice || 0);
+      const quantity = Number(openPos.quantity || 0);
+      const openedAtMs = openPos.openedAt ? new Date(openPos.openedAt).getTime() : Date.now();
+
+      let summary: PositionFillSummary | null = null;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          summary = await this.summarizePositionFills({
+            symbol,
+            side,
+            openedAtMs,
+            entryClientOid: openPos.clientOid,
+            slOrderId: opts.protectiveIds?.slOrderId ?? openPos.slOrderId,
+            tpOrderId: opts.protectiveIds?.tpOrderId ?? openPos.tpOrderId,
+          });
+        } catch (err: any) {
+          console.warn(`[KrakenFuturesBroker] No se pudieron leer los fills para el cierre de #${openPos.id}: ${err.message || err}`);
+          summary = null;
+        }
+        if (summary?.exit && quantity > 0 && summary.exit.size >= quantity * 0.999) break;
+        if (attempt < 2) await new Promise((r) => setTimeout(r, retryDelayMs));
+      }
+
+      const acc = computeCloseAccounting(
+        { side, entryPrice, quantity },
+        summary,
+        {
+          exitPrice: opts.fallbackExitPrice,
+          entryFeeRate: KrakenFuturesBroker.MAKER_FEE_RATE,
+          exitFeeRate: opts.fallbackExitFeeRate,
+          closeReason: opts.closeReason,
+        }
+      );
+      // El motivo explícito del llamador (time-stop, stop de software, flip, manual) prevalece sobre el inferido,
+      // salvo que la orden que cerró fuera un SL/TP nativo o una liquidación del exchange.
+      const inferred = summary?.exitReason || null;
+      const nativeExit = ['STOP_LOSS', 'TAKE_PROFIT', 'LIQUIDATION'].includes(inferred || '');
+      const closeReason = nativeExit || (opts.preferInferredReason && inferred)
+        ? (inferred as string)
+        : opts.closeReason;
+      if (acc.source === 'ESTIMATED') {
+        console.warn(
+          `[KrakenFuturesBroker] [CIERRE ESTIMADO] Posición #${openPos.id}: fills de salida incompletos en Kraken; ` +
+          `PnL calculado con precio estimado $${acc.exitPrice}. Revisar con la reconciliación de capital.`
+        );
+      }
+
+      const positionNetPnl = Number((Number(openPos.realizedPnl || 0) + acc.netPnl).toFixed(4));
+      const pnlPct = Number(openPos.margin || 0) > 0 ? ((acc.netPnl / Number(openPos.margin)) * 100).toFixed(2) : null;
+
+      await db.transaction(async (tx) => {
+        await tx.update(positions).set({
+          status: 'CLOSED',
+          exitPrice: acc.exitPrice.toString(),
+          realizedPnl: positionNetPnl.toFixed(4),
+          closeReason,
+          closedAt: new Date(),
+          updatedAt: new Date()
+        }).where(eq(positions.id, openPos.id));
+
+        await tx.update(trades).set({
+          status: 'CLOSED',
+          entryPrice: acc.entryPrice.toString(),
+          exitPrice: acc.exitPrice.toString(),
+          grossPnl: acc.grossPnl.toString(),
+          fee: acc.feeUsd.toString(),
+          funding: null, // Kraken /fills no informa funding: se deja explícitamente sin verificar
+          netPnl: acc.netPnl.toString(),
+          pnl: acc.netPnl.toString(),
+          ...(pnlPct !== null ? { pnlPercentage: pnlPct } : {}),
+          closeReason,
+          exitTime: new Date()
+        }).where(and(eq(trades.positionId, openPos.id), eq(trades.status, 'OPEN')));
+
+        const cohortRes = await ExperimentCohortManager.recordTradeCloseTx(tx, {
+          cohortId: openPos.cohortId || activeCohortId,
+          netPnlUsd: acc.netPnl,
+          nominalUsd: acc.nominalUsd,
+          feeUsd: acc.feeUsd,
+          positionNetPnlUsd: positionNetPnl,
+        });
+
+        if (opts.onTx) {
+          await opts.onTx(tx, { positionId: openPos.id, netPnl: acc.netPnl, closeReason });
+        }
+
+        if (cohortRes?.pauseReason === 'KELLY_EVALUATION_READY_20_TRADES' && cohortRes.pausedTriggered) {
+          // El informe se genera fuera de la transacción (lee la tabla trades ya actualizada).
+          setTimeout(() => {
+            ExperimentCohortManager.generateKellyAuditReport(openPos.cohortId || activeCohortId).catch(() => {});
+          }, 0);
+        }
+      });
+
+      console.log(
+        `[KrakenFuturesBroker] [CIERRE REAL] Posición #${openPos.id} (${side}) cerrada: ${closeReason} @ $${acc.exitPrice} ` +
+        `| bruto ${acc.grossPnl} | comisiones ${acc.feeUsd} | neto ${acc.netPnl} USD (${acc.source}).`
+      );
+    }
+
+    return openRows.length;
+  }
+
+  public async closePosition(symbol: string, closeReason: string = 'NORMAL_CLOSE'): Promise<ExecutionResult> {
     const mappedSymbol = mapKrakenSymbol(symbol);
     const isReal = this.isReal();
 
@@ -1594,6 +1751,7 @@ export class KrakenFuturesBroker extends BaseBroker {
         lado: closeSide,
         tipo: 'MARKET',
         tamano: pos.size,
+        closeReason,
         timestamp: Date.now()
       } as any);
     }
@@ -1612,64 +1770,26 @@ export class KrakenFuturesBroker extends BaseBroker {
       const oppositeSide = pos.holdSide === 'long' ? 'sell' : 'buy';
       const closeSize = formatKrakenRealOrderSize(symbol, Math.abs(pos.size), pos.entryPrice, Math.abs(pos.size) < 1);
       const endpoint = '/sendorder';
+      const reasonTag = closeReason.toLowerCase().replace(/[^a-z0-9_]/g, '_');
+      const closeClientOid = `close_${reasonTag}_${Date.now()}`.substring(0, 100);
       const payload = {
         orderType: 'mkt',
         symbol: mappedSymbol,
         side: oppositeSide,
         size: closeSize,
-        reduceOnly: true
+        reduceOnly: true,
+        cliOrdId: closeClientOid
       };
 
-      console.log(`[KrakenFuturesBroker] Cerrando posición con orden de reducción:`, payload);
+      console.log(`[KrakenFuturesBroker] Cerrando posición con orden de reducción (${closeReason}):`, payload);
       const res = await this.sendSignedRequest('POST', endpoint, payload);
 
-      // Cerrar registro en PostgreSQL + actualizar cohorte activa
+      // Cerrar registro en PostgreSQL + actualizar cohorte activa con los fills reales del exchange
       try {
-        const marketPx = await this.getMarketPrice(symbol);
-        const exitPrice = parseFloat(res?.sendStatus?.price || marketPx.toString()) || marketPx;
-        const isLinearBase = !mappedSymbol.startsWith('PI_');
-        const baseQty = isLinearBase ? closeSize : (pos.entryPrice > 0 ? closeSize / pos.entryPrice : 0);
-        const grossPnl = pos.holdSide === 'long'
-          ? Number(((exitPrice - pos.entryPrice) * baseQty).toFixed(4))
-          : Number(((pos.entryPrice - exitPrice) * baseQty).toFixed(4));
-        const closedNominal = baseQty * exitPrice;
-        const feeUsd = Number((closedNominal * (KrakenFuturesBroker.MAKER_FEE_RATE + KrakenFuturesBroker.TAKER_FEE_RATE)).toFixed(4));
-        const netPnl = Number((grossPnl - feeUsd).toFixed(4));
-        const activeCohortId = ExperimentCohortManager.getActiveCohortId();
-
-        await db.transaction(async (tx) => {
-          const openRows = await tx
-            .select()
-            .from(positions)
-            .where(and(eq(positions.symbol, symbol), eq(positions.exchange, 'kraken'), eq(positions.status, 'OPEN')));
-          for (const openPos of openRows) {
-            await tx.update(positions).set({
-              status: 'CLOSED',
-              exitPrice: exitPrice.toString(),
-              realizedPnl: (Number(openPos.realizedPnl || 0) + netPnl).toFixed(4),
-              closeReason: 'NORMAL_CLOSE',
-              closedAt: new Date(),
-              updatedAt: new Date()
-            }).where(eq(positions.id, openPos.id));
-
-            await tx.update(trades).set({
-              status: 'CLOSED',
-              exitPrice: exitPrice.toString(),
-              grossPnl: grossPnl.toString(),
-              fee: feeUsd.toString(),
-              netPnl: netPnl.toString(),
-              pnl: netPnl.toString(),
-              closeReason: 'NORMAL_CLOSE',
-              exitTime: new Date()
-            }).where(and(eq(trades.positionId, openPos.id), eq(trades.status, 'OPEN')));
-          }
-
-          await ExperimentCohortManager.recordTradeCloseTx(tx, {
-            cohortId: activeCohortId,
-            netPnlUsd: netPnl,
-            nominalUsd: closedNominal,
-            feeUsd,
-          });
+        await this.persistRealClose(symbol, {
+          closeReason,
+          fallbackExitPrice: await this.estimateMarketExitPrice(symbol, res),
+          fallbackExitFeeRate: KrakenFuturesBroker.TAKER_FEE_RATE,
         });
       } catch (dbCloseErr: any) {
         console.warn(`[KrakenFuturesBroker] [REAL] Aviso al registrar cierre en DB/cohorte: ${dbCloseErr.message || dbCloseErr}`);
@@ -1688,7 +1808,7 @@ export class KrakenFuturesBroker extends BaseBroker {
         exchange: 'kraken',
         symbol,
         positionId: typeof protection?.positionId === 'number' ? protection.positionId : null,
-        closeReason: 'CLOSE_POSITION',
+        closeReason,
         closedAt: Date.now()
       });
 
@@ -2029,6 +2149,52 @@ export class KrakenFuturesBroker extends BaseBroker {
     }
     if (size <= 0) return null;
     return { size: Number(size.toFixed(8)), avgPrice: Number((notional / size).toFixed(2)) };
+  }
+
+  /**
+   * Resume los fills reales de una posición: entrada (por cliOrdId de la orden de entrada) y todas las salidas
+   * (fills del lado opuesto desde la apertura, incluidas parciales, SL/TP nativos, time-stop y cierres a mercado).
+   * Sólo en modo real; en paper devuelve null. Lanza excepción si /fills falla.
+   * Limitación: /fills devuelve los últimos 100 fills, suficiente para posiciones intradía.
+   */
+  public async summarizePositionFills(params: {
+    symbol: string;
+    side: 'LONG' | 'SHORT';
+    openedAtMs: number;
+    entryClientOid?: string | null;
+    slOrderId?: string | null;
+    tpOrderId?: string | null;
+  }): Promise<PositionFillSummary | null> {
+    if (!this.isReal()) return null;
+
+    const mappedSymbol = mapKrakenSymbol(params.symbol).toUpperCase();
+    const res = await this.sendSignedRequest('GET', '/fills');
+    if (!res || !Array.isArray(res.fills)) {
+      throw new Error('Respuesta de Kraken /fills malformada o sin campo fills');
+    }
+    const symbolFills = res.fills
+      .filter((f: any) => String(f.symbol || '').toUpperCase() === mappedSymbol)
+      .map((f: any) => ({ ...f, _ts: new Date(f.fillTime).getTime() }))
+      .sort((a: any, b: any) => a._ts - b._ts);
+
+    const entrySide = params.side === 'LONG' ? 'buy' : 'sell';
+    const exitSide = params.side === 'LONG' ? 'sell' : 'buy';
+    // Margen de 5 s: openedAt se fija al persistir la posición, justo después del fill de entrada.
+    const since = params.openedAtMs - 5000;
+
+    const entryFills = params.entryClientOid
+      ? symbolFills.filter((f: any) => f.cliOrdId === params.entryClientOid)
+      : symbolFills.filter((f: any) => f.side === entrySide && f._ts >= since - 55000 && f._ts <= params.openedAtMs + 5000);
+    const exitFills = symbolFills.filter((f: any) => f.side === exitSide && f._ts >= since);
+
+    return {
+      entry: aggregateFills(entryFills),
+      exit: aggregateFills(exitFills),
+      exitReason: inferExitReason(exitFills[exitFills.length - 1], {
+        slOrderId: params.slOrderId,
+        tpOrderId: params.tpOrderId,
+      }),
+    };
   }
 
   /**

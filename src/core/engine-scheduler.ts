@@ -487,7 +487,21 @@ export class EngineScheduler {
             });
             if (!makerCloseRes.exitoso) {
               console.warn(`[EngineScheduler] [P3 TIME-STOP 90M] Cierre Maker no ejecutado (${makerCloseRes.error || 'TIMEOUT'}). Cerrando a mercado...`);
-              await this.broker.closePosition(this.symbol);
+              await this.broker.closePosition(this.symbol, 'TIME_STOP_90M');
+            } else {
+              // En modo real, una orden reduce-only no se registra en DB al ejecutarse: registrar aquí el cierre.
+              const brokerAny: any = this.broker;
+              if (typeof brokerAny.persistRealClose === 'function' && brokerAny.isReal?.()) {
+                try {
+                  await brokerAny.persistRealClose(this.symbol, {
+                    closeReason: 'TIME_STOP_90M',
+                    fallbackExitPrice: makerCloseRes.precioEjecutado || marketTick.price,
+                    fallbackExitFeeRate: 0.0002,
+                  });
+                } catch (persistErr: any) {
+                  console.warn(`[EngineScheduler] Aviso al registrar cierre TIME_STOP_90M: ${persistErr.message || persistErr}`);
+                }
+              }
             }
             await protectionManager.onPositionClosed(this.symbol, this.broker, true);
             await CooldownManager.getInstance().recordFullClosure({
@@ -551,7 +565,7 @@ export class EngineScheduler {
               `[EngineScheduler] ${prefix} Nivel objetivo: $${triggerCheck.targetPrice} | Precio mercado: $${triggerCheck.executedPrice}. Ejecutando cierre ordenado...`
             );
 
-            await this.broker.closePosition(this.symbol);
+            await this.broker.closePosition(this.symbol, triggerCheck.reason);
             await protectionManager.onPositionClosed(this.symbol, this.broker);
             await CooldownManager.getInstance().recordFullClosure({
               exchange: this.broker.exchangeId || 'kraken',
@@ -592,7 +606,40 @@ export class EngineScheduler {
                 )
               );
 
-            if (openDbPositions.length > 0) {
+            const brokerAny: any = this.broker;
+            const useExchangeFills =
+              openDbPositions.length > 0 &&
+              typeof brokerAny.persistRealClose === 'function' &&
+              typeof brokerAny.isReal === 'function' &&
+              brokerAny.isReal();
+
+            if (useExchangeFills) {
+              // Modo real: PnL con el precio y el tipo (maker/taker) de los fills reales, y motivo según la orden que cerró.
+              const closures: Array<{ positionId: number; netPnl: number; closeReason: string }> = [];
+              await brokerAny.persistRealClose(this.symbol, {
+                closeReason: 'EXTERNAL_EXCHANGE_CLOSE',
+                preferInferredReason: true,
+                fallbackExitPrice: marketTick.price,
+                fallbackExitFeeRate: 0.0005,
+                protectiveIds: { slOrderId: staleProtection?.slOrderId, tpOrderId: staleProtection?.tpOrderId },
+                onTx: async (_tx: any, info: { positionId: number; netPnl: number; closeReason: string }) => {
+                  closures.push(info);
+                },
+              });
+              for (const c of closures) {
+                await CooldownManager.getInstance().recordFullClosure({
+                  exchange: exchangeId,
+                  symbol: this.symbol,
+                  positionId: c.positionId,
+                  closeReason: c.closeReason,
+                  closedAt: Date.now()
+                });
+                await this.logCycle(
+                  'INFO',
+                  `[RECONCILIACIÓN AUTOMÁTICA] Posición #${c.positionId} cerrada en ${exchangeId} (${c.closeReason}, neto ${c.netPnl} USD según fills reales). Protección limpiada y cohorte actualizada.`
+                );
+              }
+            } else if (openDbPositions.length > 0) {
               const activeCohortId = ExperimentCohortManager.getActiveCohortId();
               for (const openPos of openDbPositions) {
                 const entryPx = Number(openPos.entryPrice || 0);

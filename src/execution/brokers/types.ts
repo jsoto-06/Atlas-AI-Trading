@@ -131,7 +131,7 @@ export interface IExchangeBroker {
   /**
    * Cierra de forma inmediata cualquier posición abierta para un símbolo.
    */
-  closePosition(symbol: string): Promise<ExecutionResult>;
+  closePosition(symbol: string, closeReason?: string): Promise<ExecutionResult>;
 
   /**
    * Configura órdenes protectoras (Stop Loss y Take Profit) para una posición.
