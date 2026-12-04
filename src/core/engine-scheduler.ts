@@ -32,6 +32,12 @@ import { db } from '../db/index.ts';
 import { auditLogs, positions, trades } from '../db/schema.ts';
 import { and, eq } from 'drizzle-orm';
 
+/** Etiqueta del experimento en curso (EXPERIMENT_PHASE en .env) para el estado del motor y el registro. */
+function experimentPhaseLabel(): string {
+  const v = process.env.EXPERIMENT_PHASE;
+  return v && v.trim() ? v.trim() : 'ATLAS';
+}
+
 export type EngineLifecycleState =
   | 'STOPPED'
   | 'STARTING'
@@ -117,7 +123,7 @@ export class EngineScheduler {
       lastCycleError: this.lastCycleError,
       totalCycles: this.totalCycles,
       totalDispatches: this.totalDispatches,
-      experimentPhase: 'ATLAS — EXPERIMENTO COOLDOWN 15M',
+      experimentPhase: experimentPhaseLabel(),
       activeCohortId: ExperimentCohortManager.getActiveCohortId(),
       cooldown: CooldownManager.getInstance().getCooldownStatus(this.broker?.exchangeId || activeExchange, this.symbol),
       registeredAgents: [
@@ -771,9 +777,9 @@ export class EngineScheduler {
         }
         await this.logCycle(
           resultado.exitoso ? 'INFO' : 'WARN',
-          `[ATLAS — EXPERIMENTO COOLDOWN 15M] Despacho ${resultado.exitoso ? 'EXITOSO' : 'BLOQUEADO/RECHAZADO'}: ${resultado.mensajeRespuesta}`,
+          `[${experimentPhaseLabel()}] Despacho ${resultado.exitoso ? 'EXITOSO' : 'BLOQUEADO/RECHAZADO'}: ${resultado.mensajeRespuesta}`,
           {
-            experimentPhase: 'ATLAS — EXPERIMENTO COOLDOWN 15M',
+            experimentPhase: experimentPhaseLabel(),
             resultado,
             riskOutput,
             supervisorDecision: supervisorSlot?.value?.data?.final_decision || null,
@@ -785,9 +791,9 @@ export class EngineScheduler {
       } else {
         await this.logCycle(
           'DEBUG',
-          `[ATLAS — EXPERIMENTO COOLDOWN 15M] RiskManager bloqueó la operación: ${riskOutput.rejection_reason || 'sin razón especificada'}.`,
+          `[${experimentPhaseLabel()}] RiskManager bloqueó la operación: ${riskOutput.rejection_reason || 'sin razón especificada'}.`,
           {
-            experimentPhase: 'ATLAS — EXPERIMENTO COOLDOWN 15M',
+            experimentPhase: experimentPhaseLabel(),
             riskOutput,
             supervisorDecision: supervisorSlot?.value?.data?.final_decision || null,
             supervisorScore: supervisorSlot?.value?.score ?? null,
