@@ -35,6 +35,14 @@ export class PositionProtectionManager {
   private positionIdMap: Map<number, string> = new Map(); // positionId -> symbol
   private symbolLocks: Map<string, Promise<void>> = new Map(); // Lock por símbolo para serializar mutaciones
 
+  /** Minutos del time-stop desde TIME_STOP_MINUTES (por defecto 90). 0 o negativo lo desactiva. */
+  public static timeStopMinutes(): number {
+    const raw = process.env.TIME_STOP_MINUTES;
+    if (raw === undefined || raw.trim() === '') return 90;
+    const n = Number(raw);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  }
+
   public static getInstance(): PositionProtectionManager {
     if (!PositionProtectionManager.instance) {
       PositionProtectionManager.instance = new PositionProtectionManager();
@@ -542,13 +550,15 @@ export class PositionProtectionManager {
       }
     }
 
-    // T: Time-Stop 90 min si nunca alcanzó +0.5R
+    // T: Time-stop si nunca alcanzó +0.5R. Duración en TIME_STOP_MINUTES (por defecto 90); 0 lo desactiva.
+    // En backtest walk-forward (120 días, BTC/ETH, 15m/1h) el time-stop empeoró el resultado en las 16 ventanas.
     const heldMs = nowMs - protection.timestamp;
-    if (heldMs >= 90 * 60 * 1000 && protection.maxFavorableR < 0.5) {
+    const timeStopMs = PositionProtectionManager.timeStopMinutes() * 60 * 1000;
+    if (timeStopMs > 0 && heldMs >= timeStopMs && protection.maxFavorableR < 0.5) {
       return {
         action: 'TIME_STOP_90M',
         currentR: Number(currentR.toFixed(2)),
-        reason: `Time-Stop 90m: posición lleva ${Math.floor(heldMs / 60000)} min sin alcanzar +0.5R (maxR=${protection.maxFavorableR.toFixed(2)}R).`,
+        reason: `Time-Stop ${Math.round(timeStopMs / 60000)}m: posición lleva ${Math.floor(heldMs / 60000)} min sin alcanzar +0.5R (maxR=${protection.maxFavorableR.toFixed(2)}R).`,
       };
     }
 
