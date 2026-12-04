@@ -53,6 +53,7 @@ describe('Correcciones críticas v2.3.1', () => {
       const calls: Array<{ method: string; endpoint: string; payload: any }> = [];
       let cancelSent = false;
       const broker = new KrakenFuturesBroker();
+      vi.spyOn(broker, 'setLeverage').mockResolvedValue(true);
       vi.spyOn(broker, 'getMarketPrice').mockResolvedValue(58270);
       vi.spyOn(broker as any, 'sendSignedRequest').mockImplementation(
         async (method: string, endpoint: string, payload: any) => {

@@ -17,6 +17,7 @@ import { ExperimentCohortManager } from '../../core/experiment-cohort-manager.ts
 import { PaperAccountLedger } from '../../execution/paper-account-ledger.ts';
 import { ReconciliationEngine } from '../../execution/reconciliation-engine.ts';
 import { loadUnifiedRiskSettings } from '../../core/risk-settings.ts';
+import { adminAuthHook, readAuthHook } from '../auth.ts';
 
 /**
  * Plugin de rutas Fastify para Telemetría y Conciliación de Estados (solo lectura GET).
@@ -26,30 +27,17 @@ export const telemetryRoutes: FastifyPluginAsync = async (fastify: FastifyInstan
   const calculator = new MetricsCalculator();
 
   /**
-   * Middleware de autenticación simple para endpoints sensibles de administración y telemetría.
-   * Valida que el header Authorization sea un Bearer token que coincida con ADMIN_API_TOKEN.
-   * Fail-safe: si ADMIN_API_TOKEN no está configurado, bloquea todo acceso a estos recursos.
+   * Toda la telemetría expone datos de la cuenta (saldos, posición, IDs de órdenes, historial y logs),
+   * así que exige token de lectura. Sólo el ticker (dato público de mercado) queda abierto.
+   * Las rutas de escritura y GET /config siguen exigiendo además ADMIN_API_TOKEN (preHandler propio).
    */
-  const adminAuthHook = async (request: any, reply: any) => {
-    const token = process.env.ADMIN_API_TOKEN;
-    if (!token || token.trim() === '') {
-      fastify.log.warn('ADMIN_API_TOKEN no está configurado en el entorno. Rechazando petición de forma preventiva (fail-safe).');
-      reply.status(401).send({ error: 'Unauthorized', message: 'Acceso denegado.' });
-      return;
-    }
-
-    const authHeader = request.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) {
-      reply.status(401).send({ error: 'Unauthorized', message: 'Acceso denegado.' });
-      return;
-    }
-
-    const providedToken = authHeader.substring(7).trim();
-    if (providedToken !== token.trim()) {
-      reply.status(401).send({ error: 'Unauthorized', message: 'Acceso denegado.' });
-      return;
-    }
-  };
+  const PUBLIC_TELEMETRY_PATHS = new Set(['/api/v1/telemetry/ticker']);
+  fastify.addHook('onRequest', async (request, reply) => {
+    if (request.method === 'OPTIONS') return;
+    const pathOnly = (request.url || '').split('?')[0];
+    if (PUBLIC_TELEMETRY_PATHS.has(pathOnly)) return;
+    await readAuthHook(request, reply);
+  });
 
   /**
    * 1. GET /api/v1/telemetry/state
@@ -494,8 +482,9 @@ export const telemetryRoutes: FastifyPluginAsync = async (fastify: FastifyInstan
           type: 'object',
           properties: {
             exchange: { type: 'string' },
-            demo: { type: 'number' },
-            real: { type: 'number' },
+            demo: { type: ['number', 'null'] },
+            real: { type: ['number', 'null'] },
+            balanceError: { type: ['string', 'null'] },
             activeMode: { type: 'string' },
             ledger: { type: ['object', 'null'], additionalProperties: true },
             capitalIntegrity: { type: ['object', 'null'], additionalProperties: true },
@@ -534,8 +523,10 @@ export const telemetryRoutes: FastifyPluginAsync = async (fastify: FastifyInstan
 
       const broker = BrokerFactory.getDefaultBroker();
 
-      let demoBalance = 0;
-      let realBalance = 0;
+      // null = no verificado (error de consulta). Nunca se muestra 0 como si fuera un saldo real.
+      let demoBalance: number | null = 0;
+      let realBalance: number | null = 0;
+      let balanceError: string | null = null;
 
       if (!isReal) {
         try {
@@ -545,6 +536,8 @@ export const telemetryRoutes: FastifyPluginAsync = async (fastify: FastifyInstan
           }
         } catch (e) {
           fastify.log.warn(`[TelemetryRoutes] Error al consultar balance Demo: ${e}`);
+          demoBalance = null;
+          balanceError = String((e as any)?.message || e);
         }
       } else {
         try {
@@ -554,6 +547,8 @@ export const telemetryRoutes: FastifyPluginAsync = async (fastify: FastifyInstan
           }
         } catch (e) {
           fastify.log.warn(`[TelemetryRoutes] Error al consultar balance Real: ${e}`);
+          realBalance = null;
+          balanceError = String((e as any)?.message || e);
         }
       }
 
@@ -618,6 +613,7 @@ export const telemetryRoutes: FastifyPluginAsync = async (fastify: FastifyInstan
         exchange: activeExchange,
         demo: demoBalance,
         real: realBalance,
+        balanceError,
         activeMode: isReal ? 'real' : 'demo',
         accountState,
         ledger: ledgerState,

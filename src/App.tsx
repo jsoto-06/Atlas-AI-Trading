@@ -1463,8 +1463,24 @@ export default function App() {
       ? 'Kraken Futures'
       : 'Bitget Futures';
 
+  /**
+   * Confirmación explícita del operador antes de cualquier acción que arranque o reconfigure el motor
+   * con DINERO REAL. confirmLive=true sólo se envía si la persona lo acepta en este diálogo.
+   */
+  const confirmLiveTrading = (action: string): boolean => {
+    if (!isCurrentBrokerReal) return false;
+    return window.confirm(
+      `⚠️ MODO REAL — ${currentBrokerDisplayName}\n\n${action}\n\n` +
+      'El motor enviará órdenes con dinero real. ¿Confirmas?'
+    );
+  };
+
   // Cambiar temporalidad / modo (15m Intradía vs 1h Swing) y propagar en caliente al motor 24/7
   const handleSelectTimeframe = async (newTf: '15m' | '1h') => {
+    if (engineStatus.running && adminToken && isCurrentBrokerReal && !confirmLiveTrading(`Cambiar la temporalidad del motor en marcha a ${newTf}.`)) {
+      addLog('WARN', 'EngineScheduler', 'Cambio de temporalidad cancelado: no se confirmó la operación en modo REAL.');
+      return;
+    }
     setTimeframe(newTf);
     if (engineStatus.running && adminToken) {
       try {
@@ -1495,6 +1511,10 @@ export default function App() {
 
   // Cambiar par de trading y propagar en caliente si el motor está activo
   const handleSelectSymbol = async (newSym: 'BTC/USDT' | 'ETH/USDT' | 'SOL/USDT') => {
+    if (engineStatus.running && adminToken && isCurrentBrokerReal && !confirmLiveTrading(`Cambiar el par del motor en marcha a ${newSym}.`)) {
+      addLog('WARN', 'EngineScheduler', 'Cambio de par cancelado: no se confirmó la operación en modo REAL.');
+      return;
+    }
     setSymbol(newSym);
     if (engineStatus.running && adminToken) {
       try {
@@ -1530,10 +1550,19 @@ export default function App() {
       addLog('WARN', 'EngineScheduler', 'Introduce tu Token de Administrador en la pestaña API para controlar el motor 24/7.');
       return;
     }
+    const isStarting = !engineStatus.running;
+    // Parar el motor nunca requiere confirmación; arrancarlo en REAL sí.
+    let isReal = false;
+    if (isStarting && isCurrentBrokerReal) {
+      isReal = confirmLiveTrading(`Arrancar el motor 24/7 en ${symbol} (${timeframe}).`);
+      if (!isReal) {
+        addLog('WARN', 'EngineScheduler', 'Arranque cancelado: no se confirmó la operación en modo REAL.');
+        return;
+      }
+    }
     setIsTogglingEngine(true);
     try {
       const endpoint = engineStatus.running ? '/api/v1/engine/stop' : '/api/v1/engine/start';
-      const isReal = isCurrentBrokerReal;
       const res = await fetch(endpoint, {
         method: 'POST',
         headers: {

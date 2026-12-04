@@ -46,12 +46,17 @@ export class TechnicalAnalystAgent extends BaseAgent {
   private async getHtf1hRegime(
     symbol: string,
     currentTimeframe: string,
-    currentCandles: Candle[]
+    currentCandles: Candle[],
+    isBacktest: boolean = false
   ): Promise<IndicadoresCuantitativos['htf'] | undefined> {
     try {
       let candles1h: Candle[] = [];
       if (currentTimeframe === '1h') {
         candles1h = currentCandles;
+      } else if (isBacktest) {
+        // Backtest: el régimen 1h se reconstruye sólo con las velas disponibles hasta la vela evaluada.
+        // Antes se descargaban las velas 1h ACTUALES de la API para cada vela histórica (sesgo de anticipación).
+        candles1h = this.resampleToHourly(currentCandles);
       } else {
         const cacheKey = `${symbol}-1h`;
         const now = Date.now();
@@ -96,6 +101,28 @@ export class TechnicalAnalystAgent extends BaseAgent {
     } catch {
       return undefined;
     }
+  }
+
+  /**
+   * Agrega velas intradía en velas de 1h alineadas a la hora. La última hora puede estar incompleta:
+   * su cierre es el último precio conocido en ese momento, igual que en vivo.
+   */
+  private resampleToHourly(candles: Candle[]): Candle[] {
+    const HOUR = 3600000;
+    const buckets = new Map<number, Candle>();
+    for (const c of [...candles].sort((a, b) => a.time - b.time)) {
+      const start = Math.floor(c.time / HOUR) * HOUR;
+      const b = buckets.get(start);
+      if (!b) {
+        buckets.set(start, { time: start, open: c.open, high: c.high, low: c.low, close: c.close, volume: c.volume });
+      } else {
+        b.high = Math.max(b.high, c.high);
+        b.low = Math.min(b.low, c.low);
+        b.close = c.close;
+        b.volume += c.volume;
+      }
+    }
+    return Array.from(buckets.values()).sort((a, b) => a.time - b.time);
   }
 
   private lastFetchedMetadata: MarketDataMetadata | undefined;
@@ -512,7 +539,8 @@ export class TechnicalAnalystAgent extends BaseAgent {
     const atr = this.calcularATR(velas, 14);
     const bollinger = this.calcularBandasBollinger(preciosCierre, 20);
     const adx = this.calcularADX(velas, 14);
-    const htf = await this.getHtf1hRegime(symbol, timeframe, velas);
+    const isBacktest = this.blackboard.getActiveCycle(symbol, timeframe)?.startsWith('BT_') ?? false;
+    const htf = await this.getHtf1hRegime(symbol, timeframe, velas, isBacktest);
 
     const indicadores: IndicadoresCuantitativos = {
       rsi,

@@ -17,6 +17,18 @@ export interface BacktestConfig {
   readonly fee_rate?: number;               // Tasa de comisión por transacción (ej: 0.0006 para 0.06%)
   readonly slippage_simulation_factor?: number; // Factor máximo de deslizamiento (ej: 0.0005)
   readonly leverage?: number;               // Apalancamiento simulado (ej: 10)
+  /**
+   * Comisiones separadas maker/taker (como en Kraken: 0.0002 / 0.0005). Si se indican, la entrada (Post-Only)
+   * y el TP (límite) pagan maker; el SL, la liquidación, el time-stop y el cierre final pagan taker.
+   * Si no se indican, se usa `fee_rate` para todo (compatibilidad).
+   */
+  readonly maker_fee_rate?: number;
+  readonly taker_fee_rate?: number;
+  /**
+   * Reglas de salida del motor en vivo (por defecto activadas): SL a breakeven (+0.12%) al alcanzar +1R
+   * y time-stop a los 90 min si la posición nunca llegó a +0.5R.
+   */
+  readonly live_exit_rules?: boolean;
 }
 
 /**

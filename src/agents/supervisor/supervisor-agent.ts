@@ -12,6 +12,21 @@ import { MarketDataFactory } from '../../providers/market-data-factory.ts';
 let aiInstance: GoogleGenAI | null = null;
 
 /**
+ * Regla del comité cognitivo: sólo puede vetar. El resultado es la decisión matemática si el comité la
+ * confirma exactamente; en cualquier otro caso (rechazo, HOLD o dirección distinta) es HOLD.
+ * Con decisión matemática HOLD el resultado es siempre HOLD.
+ */
+export function resolveCommitteeDecision(
+  mathDecision: SupervisorFinalDecision,
+  committeeDecision: SupervisorFinalDecision,
+  committeeRejected: boolean
+): SupervisorFinalDecision {
+  if (mathDecision === 'HOLD') return 'HOLD';
+  if (committeeRejected || committeeDecision !== mathDecision) return 'HOLD';
+  return mathDecision;
+}
+
+/**
  * Inicializador perezoso para el cliente de Gemini API con cabecera de telemetría.
  */
 function getGeminiClient(): GoogleGenAI | null {
@@ -321,13 +336,24 @@ Reglas Ejecutivas de Decisión:
           const parsedResult = JSON.parse(response.text);
           console.log(`[SupervisorAgent] Comité finalizado. Rechazo/Veto: ${parsedResult.comiteRechazo}, Decisión: ${parsedResult.comiteDecision}`);
 
-          // Si el comité cognitivo rechaza o decide HOLD para preservar capital, forzamos HOLD
-          if (parsedResult.comiteRechazo === true || parsedResult.comiteDecision === 'HOLD') {
+          // El comité cognitivo es sólo un filtro: puede VETAR (forzar HOLD) la propuesta matemática, pero nunca
+          // crear una operación que el algoritmo no propuso ni invertir su dirección.
+          const comiteDecision = parsedResult.comiteDecision as SupervisorFinalDecision;
+          const veto = resolveCommitteeDecision(decisionMatematica, comiteDecision, parsedResult.comiteRechazo === true) === 'HOLD';
+
+          if (decisionMatematica === 'HOLD') {
             final_decision = 'HOLD';
-            justificacion_cognitiva = `[VETO / PRESERVACIÓN DE CAPITAL] El Comité de Riesgos ha vetado la propuesta cuantitativa de ${decisionMatematica}. Motivo: ${parsedResult.justificacionCognitiva} Riesgos identificados: ${parsedResult.riesgosPrincipales}`;
+            justificacion_cognitiva = comiteDecision !== 'HOLD'
+              ? `[SIN SEÑAL MATEMÁTICA] El comité sugirió ${comiteDecision}, pero no puede abrir operaciones sin propuesta del algoritmo (score ${composite_score}). Se mantiene HOLD. ${parsedResult.justificacionCognitiva}`
+              : `${parsedResult.justificacionCognitiva}\nRiesgos Monitoreados: ${parsedResult.riesgosPrincipales}`;
+          } else if (veto) {
+            final_decision = 'HOLD';
+            justificacion_cognitiva = `[VETO / PRESERVACIÓN DE CAPITAL] El Comité de Riesgos ha vetado la propuesta cuantitativa de ${decisionMatematica}` +
+              `${comiteDecision !== 'HOLD' && comiteDecision !== decisionMatematica ? ` (sugirió la dirección contraria ${comiteDecision}, tratada como veto)` : ''}. ` +
+              `Motivo: ${parsedResult.justificacionCognitiva} Riesgos identificados: ${parsedResult.riesgosPrincipales}`;
             console.log('[SupervisorAgent] Decisión ejecutiva final reescrita a HOLD por motivos de riesgo cognitivo.');
           } else {
-            final_decision = parsedResult.comiteDecision as SupervisorFinalDecision;
+            final_decision = decisionMatematica;
             justificacion_cognitiva = `${parsedResult.justificacionCognitiva}\nRiesgos Monitoreados: ${parsedResult.riesgosPrincipales}`;
           }
 

@@ -34,6 +34,7 @@ describe('Kraken Futures REAL micro-account sizing & protections ($20 account)',
     process.env.KRAKEN_API_SECRET = Buffer.from('real_secret').toString('base64');
 
     const broker = new KrakenFuturesBroker();
+    vi.spyOn(broker, 'setLeverage').mockResolvedValue(true);
     vi.spyOn(broker, 'getMarketPrice').mockResolvedValue(59310);
 
     const payloads: any[] = [];
@@ -66,7 +67,8 @@ describe('Kraken Futures REAL micro-account sizing & protections ($20 account)',
     expect(res.error).toBe('POST_ONLY_WOULD_CROSS');
     // Only the entry /sendorder should have been sent (no SL/TP attached)
     expect(payloads).toHaveLength(1);
-    expect(payloads[0].payload.size).toBe(0.0003);
+    // $15 aprobados / $59310 = 0.000253 BTC -> entrada redondeada hacia abajo (0.0003 BTC serían $17.79, +19% de riesgo)
+    expect(payloads[0].payload.size).toBe(0.0002);
     expect(payloads[0].payload.limitPrice).toBe(59310);
     expect(payloads[0].payload.orderType).toBe('post');
   });
@@ -77,6 +79,7 @@ describe('Kraken Futures REAL micro-account sizing & protections ($20 account)',
     process.env.KRAKEN_API_SECRET = Buffer.from('real_secret').toString('base64');
 
     const broker = new KrakenFuturesBroker();
+    vi.spyOn(broker, 'setLeverage').mockResolvedValue(true);
     vi.spyOn(broker, 'getMarketPrice').mockResolvedValue(59400);
 
     const payloads: any[] = [];

@@ -11,7 +11,7 @@ import { BrokerFactory } from '../../execution/brokers/broker-factory.ts';
 import { Blackboard } from '../../core/blackboard.ts';
 import { RiskManagerAgent } from '../../agents/risk/risk-manager-agent.ts';
 import { RiskManagerAnalystOutput } from '../../agents/risk/types.ts';
-import crypto from 'crypto';
+import { adminAuthHook, readAuthHook } from '../auth.ts';
 
 /**
  * Plugin de rutas Fastify para el control del Motor de Ciclo Mínimo y Backtesting.
@@ -20,37 +20,11 @@ export const engineRoutes: FastifyPluginAsync = async (fastify: FastifyInstance)
   const engine = EngineScheduler.getInstance();
 
   /**
-   * Middleware de autenticación con comparación en tiempo constante (constant-time) para prevenir ataques de sincronización.
-   */
-  const adminAuthHook = async (request: any, reply: any) => {
-    const token = process.env.ADMIN_API_TOKEN;
-    if (!token || token.trim() === '') {
-      fastify.log.warn('ADMIN_API_TOKEN no está configurado. Rechazando petición de forma preventiva (fail-safe).');
-      reply.status(401).send({ error: 'Unauthorized', message: 'Acceso denegado.' });
-      return;
-    }
-
-    const authHeader = request.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) {
-      reply.status(401).send({ error: 'Unauthorized', message: 'Acceso denegado.' });
-      return;
-    }
-
-    const providedToken = authHeader.substring(7).trim();
-    const tokenBuf = Buffer.from(token.trim());
-    const providedBuf = Buffer.from(providedToken);
-
-    if (tokenBuf.length !== providedBuf.length || !crypto.timingSafeEqual(tokenBuf, providedBuf)) {
-      reply.status(401).send({ error: 'Unauthorized', message: 'Acceso denegado.' });
-      return;
-    }
-  };
-
-  /**
    * GET /api/v1/engine/status
-   * Telemetría de solo lectura del estado del motor (accesible en LAN para visualización móvil).
+   * Estado del motor (modo real/paper, cohorte, cooldown). Exige token de lectura
+   * (ADMIN_API_TOKEN o TELEMETRY_READ_TOKEN para dispositivos de sólo visualización).
    */
-  fastify.get('/status', async (request, reply) => {
+  fastify.get('/status', { preHandler: readAuthHook }, async (request, reply) => {
     return reply.send(engine.getStatus());
   });
 

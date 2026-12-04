@@ -98,6 +98,7 @@ export class KrakenFuturesBroker extends BaseBroker {
   private lastKnownPrice: number = 0;
   private executionListener: KrakenExecutionListener = KrakenExecutionListener.getInstance();
   private hydrated: boolean = false;
+  private leverageApplied: Map<string, number> = new Map(); // símbolo Kraken -> maxLeverage verificado
 
   /**
    * Hidrata las posiciones abiertas desde PostgreSQL al reiniciar o instanciar el broker.
@@ -242,11 +243,12 @@ export class KrakenFuturesBroker extends BaseBroker {
    * Realiza una solicitud HTTP autenticada a Kraken Futures API v3.
    */
   private async sendSignedRequest(
-    method: 'GET' | 'POST',
+    method: 'GET' | 'POST' | 'PUT',
     endpointPath: string,
     params: Record<string, any> = {}
   ): Promise<any> {
-    const isGet = method === 'GET';
+    // GET y PUT de Kraken Futures llevan los parámetros en la query string (que también se firma).
+    const isGet = method !== 'POST';
     const formParams = new URLSearchParams();
 
     for (const [k, v] of Object.entries(params)) {
@@ -290,22 +292,45 @@ export class KrakenFuturesBroker extends BaseBroker {
   /**
    * Configura o valida el apalancamiento objetivo para el contrato en Kraken Futures.
    */
+  /**
+   * Fija el apalancamiento máximo del contrato en Kraken Futures (PUT /leveragepreferences).
+   * En Kraken, fijar maxLeverage pone el contrato en margen aislado con ese tope; sin preferencia,
+   * opera en margen cruzado contra todo el saldo. Primero se lee la preferencia actual y sólo se
+   * cambia si difiere. Devuelve false si no se pudo fijar o verificar (el llamador debe bloquear la entrada).
+   */
   public async setLeverage(symbol: string, leverage: number, _holdSide?: 'long' | 'short'): Promise<boolean> {
     const krakenSym = mapKrakenSymbol(symbol);
     if (!this.isReal()) {
       return true;
     }
+    const target = Math.max(1, Math.round(leverage));
+    if (this.leverageApplied.get(krakenSym) === target) {
+      return true;
+    }
+
+    const readCurrent = async (): Promise<number | null> => {
+      const res = await this.sendSignedRequest('GET', '/leveragepreferences');
+      const prefs: any[] = Array.isArray(res?.leveragePreferences) ? res.leveragePreferences : [];
+      const pref = prefs.find((p) => String(p.symbol || '').toUpperCase() === krakenSym.toUpperCase());
+      const v = pref ? Number(pref.maxLeverage) : NaN;
+      return Number.isFinite(v) ? v : null;
+    };
 
     try {
-      const endpoint = '/derivatives/api/v3/setleverage';
-      await this.sendSignedRequest('POST', endpoint, {
-        symbol: krakenSym,
-        leverage: leverage.toString()
-      });
+      if ((await readCurrent()) !== target) {
+        console.log(`[KrakenFuturesBroker] Fijando apalancamiento máximo ${target}x (margen aislado) en ${krakenSym}...`);
+        await this.sendSignedRequest('PUT', '/leveragepreferences', { symbol: krakenSym, maxLeverage: target });
+        const confirmed = await readCurrent();
+        if (confirmed !== target) {
+          console.error(`[KrakenFuturesBroker] Kraken no confirma maxLeverage=${target} en ${krakenSym} (actual: ${confirmed ?? 'sin preferencia'}).`);
+          return false;
+        }
+      }
+      this.leverageApplied.set(krakenSym, target);
       return true;
     } catch (err: any) {
-      console.warn(`[KrakenFuturesBroker] Aviso setLeverage para ${krakenSym}: ${err.message || err}`);
-      return true;
+      console.error(`[KrakenFuturesBroker] No se pudo fijar el apalancamiento de ${krakenSym}: ${err.message || err}`);
+      return false;
     }
   }
 
@@ -949,14 +974,49 @@ export class KrakenFuturesBroker extends BaseBroker {
       `[KrakenFuturesBroker] Preparando orden en Kraken Futures REAL para ${mappedSymbol} (${request.lado}) [${leverageToUse}x]...`
     );
 
+    // Las entradas exigen que el apalancamiento calculado esté fijado en el exchange (fail-closed).
+    // Las órdenes reduce-only (salidas) nunca se bloquean por esto.
+    if (!request.reduceOnly) {
+      const leverageOk = await this.setLeverage(request.simbolo, leverageToUse);
+      if (!leverageOk) {
+        return {
+          exitoso: false,
+          clientOrderId,
+          mensajeRespuesta: `Entrada bloqueada: no se pudo fijar/verificar el apalancamiento ${leverageToUse}x en Kraken Futures.`,
+          timestamp: Date.now(),
+          error: 'LEVERAGE_NOT_SET',
+          reintentosRealizados: 0
+        };
+      }
+    }
+
     const transaccion = async (): Promise<ExecutionResult> => {
       const currentPrice = await this.getMarketPrice(request.simbolo);
+      // Entradas: redondeo hacia abajo (nunca superar el nocional aprobado por el RiskManager).
+      // Salidas reduce-only: al paso más cercano para cubrir la posición.
       const realOrderSize = formatKrakenRealOrderSize(
         request.simbolo,
         request.tamano,
         currentPrice,
-        Boolean(request.tamanoEnBase)
+        Boolean(request.tamanoEnBase),
+        request.reduceOnly ? 'nearest' : 'floor'
       );
+
+      if (!(realOrderSize > 0)) {
+        const minNotional = (mappedSymbol.startsWith('PI_') ? 1 : 0.0001 * currentPrice).toFixed(2);
+        console.warn(
+          `[KrakenFuturesBroker] [REAL] Entrada rechazada: nocional aprobado $${Number(request.tamano).toFixed(2)} ` +
+          `inferior al tamaño mínimo del contrato (~$${minNotional}).`
+        );
+        return {
+          exitoso: false,
+          clientOrderId,
+          mensajeRespuesta: `Tamaño aprobado ($${Number(request.tamano).toFixed(2)}) inferior al mínimo del contrato (~$${minNotional}). No se infla el tamaño por encima del riesgo aprobado.`,
+          timestamp: Date.now(),
+          error: 'ORDER_BELOW_MIN_SIZE',
+          reintentosRealizados: 0
+        };
+      }
 
       const endpoint = '/sendorder';
       const resolvedOrderType =
@@ -1335,10 +1395,12 @@ export class KrakenFuturesBroker extends BaseBroker {
           }
         }
       }
-      return 0;
+      throw new Error('Respuesta de /accounts sin saldo flex ni cash reconocible');
     } catch (err: any) {
-      console.warn(`[KrakenFuturesBroker] Aviso al consultar balance: ${err.message}. Retornando 0 como salvaguarda.`);
-      return 0;
+      // Un error de consulta NO es un saldo de 0: se propaga para que el llamador bloquee (fail-closed)
+      // en lugar de confundirlo con "cuenta vacía" o mostrar un saldo falso.
+      console.error(`[KrakenFuturesBroker] Error al consultar balance real: ${err.message || err}`);
+      throw new Error(`[KRAKEN_BALANCE_QUERY_FAILED] ${err.message || err}`);
     }
   }
 
@@ -1434,15 +1496,9 @@ export class KrakenFuturesBroker extends BaseBroker {
         asset,
       };
     } catch (err: any) {
-      console.warn(`[KrakenFuturesBroker] Error al obtener estado de cuenta: ${err.message}.`);
-      const available = await this.getBalance(asset);
-      return {
-        availableBalance: available,
-        lockedMargin: 0,
-        unrealizedPnl: 0,
-        totalEquity: available,
-        asset,
-      };
+      // Sin fallback a un saldo inventado: el error se propaga y los llamadores bloquean nuevas entradas.
+      console.error(`[KrakenFuturesBroker] Error al obtener estado de cuenta real: ${err.message || err}`);
+      throw err;
     }
   }
 

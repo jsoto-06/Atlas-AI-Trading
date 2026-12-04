@@ -1,19 +1,22 @@
+# Las credenciales de PostgreSQL se leen de .env (no versionado): SQL_USER, SQL_PASSWORD, SQL_DB_NAME.
+# Docker Compose interpola ${...} desde el .env del directorio del proyecto.
 services:
   atlas-db:
     image: postgres:15-alpine
     container_name: atlas_postgres
     restart: unless-stopped
     environment:
-      POSTGRES_USER: atlas_user
-      POSTGRES_PASSWORD: atlas_db_password_2026
-      POSTGRES_DB: atlas_trading
+      POSTGRES_USER: ${SQL_USER:-atlas_user}
+      POSTGRES_PASSWORD: ${SQL_PASSWORD:?Define SQL_PASSWORD en .env}
+      POSTGRES_DB: ${SQL_DB_NAME:-atlas_trading}
     ports:
-      - "5433:5432"
+      # Sólo accesible desde el propio host (no desde la LAN).
+      - "127.0.0.1:5433:5432"
     volumes:
       - ./init-db:/docker-entrypoint-initdb.d:ro
       - atlas_pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U atlas_user -d atlas_trading"]
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 5s
       timeout: 5s
       retries: 5
@@ -32,10 +35,10 @@ services:
       - BITGET_MODO_REAL=false
       - SQL_HOST=atlas-db
       - SQL_PORT=5432
-      - SQL_USER=atlas_user
-      - SQL_PASSWORD=atlas_db_password_2026
-      - SQL_DB_NAME=atlas_trading
-      - DATABASE_URL=postgresql://atlas_user:atlas_db_password_2026@atlas-db:5432/atlas_trading
+      - SQL_USER=${SQL_USER:-atlas_user}
+      - SQL_PASSWORD=${SQL_PASSWORD:?Define SQL_PASSWORD en .env}
+      - SQL_DB_NAME=${SQL_DB_NAME:-atlas_trading}
+      - DATABASE_URL=postgresql://${SQL_USER:-atlas_user}:${SQL_PASSWORD:?Define SQL_PASSWORD en .env}@atlas-db:5432/${SQL_DB_NAME:-atlas_trading}
     env_file:
       - .env
     volumes:

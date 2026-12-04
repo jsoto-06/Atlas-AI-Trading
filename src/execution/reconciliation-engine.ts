@@ -802,27 +802,57 @@ export class ReconciliationEngine {
             const sideNorm = (exchangePos.holdSide || 'long').toUpperCase() === 'SHORT' ? 'SHORT' : 'LONG';
             const contracts = Math.abs(exchangePos.size);
             const entryPrice = exchangePos.entryPrice || 0;
-            const nominal = contracts;
-            const margin = nominal / 10;
-            const coinQty = entryPrice > 0 ? contracts / entryPrice : 0;
+            // Unidades del tamaño según el broker: el paper de Kraken usa contratos de $1 (USD nocional);
+            // Kraken real (PF_ lineal), Bitget y Hyperliquid devuelven el tamaño en la moneda base (BTC).
+            const brokerIsReal = typeof broker.isReal === 'function' ? broker.isReal() : false;
+            const rawSymbol = String(exchangePos.rawSymbol || '').toUpperCase();
+            const sizeIsUsd = (exchangeId === 'kraken' && !brokerIsReal) || rawSymbol.startsWith('PI_');
+            const coinQty = sizeIsUsd ? (entryPrice > 0 ? contracts / entryPrice : 0) : contracts;
+            const nominal = sizeIsUsd ? contracts : contracts * entryPrice;
+            const leverage = 10;
+            const margin = nominal / leverage;
+            const activeCohortId = ExperimentCohortManager.getActiveCohortId();
 
-            await db.insert(positions).values({
-              userId: 1,
-              symbol,
-              exchange: exchangeId,
-              side: sideNorm,
-              status: 'OPEN',
-              contracts: contracts.toString(),
-              quantity: coinQty.toFixed(6),
-              nominal: nominal.toString(),
-              margin: margin.toString(),
-              leverage: 10,
-              entryPrice: entryPrice.toString(),
-              unrealizedPnl: (exchangePos.unrealizedPnl || 0).toString(),
-              realizedPnl: '0',
-              closeReason: 'RECOVERED_ON_STARTUP',
-              cohortId: ExperimentCohortManager.getActiveCohortId(),
-              openedAt: new Date()
+            // Sin SL/TP: el monitor de protección del motor coloca protección de emergencia en el primer ciclo.
+            await db.transaction(async (tx) => {
+              const [inserted] = await tx.insert(positions).values({
+                userId: 1,
+                symbol,
+                exchange: exchangeId,
+                side: sideNorm,
+                status: 'OPEN',
+                contracts: contracts.toString(),
+                quantity: coinQty.toFixed(8),
+                nominal: nominal.toFixed(4),
+                margin: margin.toFixed(4),
+                leverage,
+                entryPrice: entryPrice.toString(),
+                unrealizedPnl: (exchangePos.unrealizedPnl || 0).toString(),
+                realizedPnl: '0',
+                protectionStatus: 'UNPROTECTED',
+                closeReason: 'RECOVERED_ON_STARTUP',
+                cohortId: activeCohortId,
+                openedAt: new Date()
+              }).returning();
+
+              // Fila de trade enlazada para que el cierre quede registrado como un trade de la cohorte.
+              await tx.insert(trades).values({
+                userId: 1,
+                symbol,
+                exchange: exchangeId,
+                side: sideNorm,
+                positionType: 'futures',
+                leverage,
+                entryPrice: entryPrice.toString(),
+                contracts: contracts.toString(),
+                quantity: coinQty.toFixed(8),
+                nominal: nominal.toFixed(4),
+                margin: margin.toFixed(4),
+                status: 'OPEN',
+                positionId: inserted?.id,
+                cohortId: activeCohortId,
+                entryTime: new Date()
+              });
             });
           } catch (insertErr: any) {
             console.warn(`[ReconciliationEngine] Error al registrar posición recuperada en DB: ${insertErr.message || insertErr}`);

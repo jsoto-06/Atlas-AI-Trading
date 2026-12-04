@@ -228,7 +228,19 @@ export class OrderRouter {
       if (typeof this.broker.getAccountState === 'function') {
         try {
           liveAccountState = await this.broker.getAccountState('USDT');
-        } catch {}
+        } catch (accErr: any) {
+          const brokerIsReal = typeof (this.broker as any).isReal === 'function' && (this.broker as any).isReal();
+          if (brokerIsReal) {
+            // Sin estado de cuenta verificado la compuerta de cohorte evaluaría con datos de la DB: se bloquea.
+            return {
+              exitoso: false,
+              mensajeRespuesta: `Despacho bloqueado: no se pudo verificar el estado de la cuenta real (${accErr?.message || accErr}).`,
+              timestamp: Date.now(),
+              error: 'ACCOUNT_STATE_UNAVAILABLE',
+              reintentosRealizados: 0
+            };
+          }
+        }
       }
       const cohortGate = await ExperimentCohortManager.evaluatePreTradeGate(
         undefined,
