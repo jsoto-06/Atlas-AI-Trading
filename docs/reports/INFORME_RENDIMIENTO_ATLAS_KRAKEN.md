@@ -1,5 +1,11 @@
 # 📊 Informe Exhaustivo de Rendimiento y Comportamiento: Atlas AI Trading en Kraken Futures
 
+> [!WARNING]
+> **Revisión del 2026-12-04 — cifras contrastadas con PostgreSQL (`trades`, `positions`, `experiment_cohorts`) y con los fills de Kraken.** El texto original se conserva debajo sin cambios.
+>
+> - Los 47 trades de este informe (19–20 nov, −3.91%) **no existen en la base de datos actual**: el primer trade y la primera posición registrados son del 2026-11-20 20:39 UTC. El capital se reinició a $1,000 justo antes de la prueba de 24 h, por lo que estas cifras no se pueden verificar.
+> - La numeración de trades de este informe (p. ej. «Trade #52») no corresponde a los IDs actuales de la tabla `trades`.
+
 > **Fecha del Informe:** 20 de Noviembre de 2026  
 > **Periodo de Operación Analizado:** 19/11/2026 13:22 UTC — 20/11/2026 14:16 UTC (~25 horas ininterrumpidas)  
 > **Exchange Activo:** Kraken Futures (`kraken` / Contrato: `PF_XBTUSD`)  

@@ -1,5 +1,11 @@
 # 🛡️ ATLAS AI TRADING — Auditoría Forense y Corrección: Drawdown de INITIAL_BOOTSTRAP
 
+> [!WARNING]
+> **Revisión del 2026-12-04 — cifras contrastadas con PostgreSQL (`trades`, `positions`, `experiment_cohorts`) y con los fills de Kraken.** El texto original se conserva debajo sin cambios.
+>
+> - El bug descrito (margen bloqueado contado como pérdida) existió y la corrección está cubierta por `tests/execution/bootstrap-drawdown-accounting.test.ts`.
+> - La cohorte no se reactivó sola: `audit_logs` registra dos reactivaciones explícitas por autorización del usuario (26-nov 10:00 y 18:00 UTC).
+
 > **Fecha y Hora de la Auditoría:** 26 de Noviembre de 2026 — 15:50 UTC  
 > **Cohorte Afectada:** `PHASE_2_COOLDOWN_15M`  
 > **Exchange Activo:** Kraken Futures (`kraken` / `BTC/USDT` / `PF_XBTUSD`)  
@@ -27,16 +33,16 @@ $$\text{Drawdown} = \frac{948.2029 - 883.6029}{948.2029} = \frac{64.6000}{948.20
 * **Diagnóstico Forense:** Los \$64.60 USD **no eran una pérdida**, sino colateral activo. La equity real de la cuenta en ese instante era de \$948.2029 USD (con uPnL de -\$1.36 USD $\rightarrow$ \$946.84 USD / 0.14% de drawdown flotante). El Trade #73 cerró posteriormente en su Stop Loss con una pérdida neta total de **-\$4.6478 USD** (drawdown real cerrado: **0.49%**, completamente dentro del límite del 5% y del tope monetario de \$5.00 USD).
 
 ### Archivos Afectados y Modificados:
-1. [`src/execution/brokers/types.ts`](file:///home/jony/apps/Atlas-AI-Trading/src/execution/brokers/types.ts): Definición de la interfaz `BrokerAccountState` (`availableBalance`, `lockedMargin`, `unrealizedPnl`, `totalEquity`) y métodos `getAccountState` / `getEquity`.
-2. [`src/execution/brokers/base-broker.ts`](file:///home/jony/apps/Atlas-AI-Trading/src/execution/brokers/base-broker.ts): Implementación base por defecto de `getAccountState` y `getEquity`.
-3. [`src/execution/brokers/kraken-broker.ts`](file:///home/jony/apps/Atlas-AI-Trading/src/execution/brokers/kraken-broker.ts): Implementación de `getAccountState` calculando de forma desacoplada el saldo libre, el margen retenido en `simPositions` y el PnL flotante en tiempo real (o flex margin en real).
-4. [`src/execution/brokers/hyperliquid-broker.ts`](file:///home/jony/apps/Atlas-AI-Trading/src/execution/brokers/hyperliquid-broker.ts): Implementación de `getAccountState` para demo (ledger) y real (`clearinghouseState`).
-5. [`src/execution/brokers/bitget-broker.ts`](file:///home/jony/apps/Atlas-AI-Trading/src/execution/brokers/bitget-broker.ts): Implementación de `getAccountState` desagregando available, locked, unrealizedPL y equity.
-6. [`src/core/experiment-cohort-manager.ts`](file:///home/jony/apps/Atlas-AI-Trading/src/core/experiment-cohort-manager.ts): Actualización de `evaluatePreTradeGate` para normalizar entradas de capital, asegurar que el margen nunca se compute como pérdida e incorporar el PnL flotante a la pérdida diaria.
-7. [`src/agents/risk/risk-manager-agent.ts`](file:///home/jony/apps/Atlas-AI-Trading/src/agents/risk/risk-manager-agent.ts): Sincronización del capital base con `totalEquity` (denominador de drawdown), evaluación de `availableBalance` solo para ejecución, y transmisión del estado contable completo a `evaluatePreTradeGate`.
-8. [`src/execution/order-router.ts`](file:///home/jony/apps/Atlas-AI-Trading/src/execution/order-router.ts): Transmisión del estado contable `getAccountState()` a la compuerta de cohorte.
-9. [`src/api/routes/telemetry.ts`](file:///home/jony/apps/Atlas-AI-Trading/src/api/routes/telemetry.ts): Exposición de `accountState` en la ruta `/telemetry/balances`.
-10. [`tests/execution/bootstrap-drawdown-accounting.test.ts`](file:///home/jony/apps/Atlas-AI-Trading/tests/execution/bootstrap-drawdown-accounting.test.ts): Suite formal automatizada para los escenarios A a F.
+1. [`src/execution/brokers/types.ts`](../../src/execution/brokers/types.ts): Definición de la interfaz `BrokerAccountState` (`availableBalance`, `lockedMargin`, `unrealizedPnl`, `totalEquity`) y métodos `getAccountState` / `getEquity`.
+2. [`src/execution/brokers/base-broker.ts`](../../src/execution/brokers/base-broker.ts): Implementación base por defecto de `getAccountState` y `getEquity`.
+3. [`src/execution/brokers/kraken-broker.ts`](../../src/execution/brokers/kraken-broker.ts): Implementación de `getAccountState` calculando de forma desacoplada el saldo libre, el margen retenido en `simPositions` y el PnL flotante en tiempo real (o flex margin en real).
+4. [`src/execution/brokers/hyperliquid-broker.ts`](../../src/execution/brokers/hyperliquid-broker.ts): Implementación de `getAccountState` para demo (ledger) y real (`clearinghouseState`).
+5. [`src/execution/brokers/bitget-broker.ts`](../../src/execution/brokers/bitget-broker.ts): Implementación de `getAccountState` desagregando available, locked, unrealizedPL y equity.
+6. [`src/core/experiment-cohort-manager.ts`](../../src/core/experiment-cohort-manager.ts): Actualización de `evaluatePreTradeGate` para normalizar entradas de capital, asegurar que el margen nunca se compute como pérdida e incorporar el PnL flotante a la pérdida diaria.
+7. [`src/agents/risk/risk-manager-agent.ts`](../../src/agents/risk/risk-manager-agent.ts): Sincronización del capital base con `totalEquity` (denominador de drawdown), evaluación de `availableBalance` solo para ejecución, y transmisión del estado contable completo a `evaluatePreTradeGate`.
+8. [`src/execution/order-router.ts`](../../src/execution/order-router.ts): Transmisión del estado contable `getAccountState()` a la compuerta de cohorte.
+9. [`src/api/routes/telemetry.ts`](../../src/api/routes/telemetry.ts): Exposición de `accountState` en la ruta `/telemetry/balances`.
+10. [`tests/execution/bootstrap-drawdown-accounting.test.ts`](../../tests/execution/bootstrap-drawdown-accounting.test.ts): Suite formal automatizada para los escenarios A a F.
 
 ---
 
@@ -54,7 +60,7 @@ $$\text{Drawdown} = \frac{948.2029 - 883.6029}{948.2029} = \frac{64.6000}{948.20
 
 ## 3. Resultados de los Escenarios de Prueba Obligatorios (A – F)
 
-Archivo de pruebas: [`tests/execution/bootstrap-drawdown-accounting.test.ts`](file:///home/jony/apps/Atlas-AI-Trading/tests/execution/bootstrap-drawdown-accounting.test.ts)
+Archivo de pruebas: [`tests/execution/bootstrap-drawdown-accounting.test.ts`](../../tests/execution/bootstrap-drawdown-accounting.test.ts)
 
 ```mermaid
 flowchart TD

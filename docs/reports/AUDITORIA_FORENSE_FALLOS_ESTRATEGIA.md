@@ -1,5 +1,12 @@
 # 📊 Auditoría Crítica de Rentabilidad #48: Atlas AI Trading en Kraken Futures
 
+> [!WARNING]
+> **Revisión del 2026-12-04 — cifras contrastadas con PostgreSQL (`trades`, `positions`, `experiment_cohorts`) y con los fills de Kraken.** El texto original se conserva debajo sin cambios.
+>
+> - Es el informe más fiable de la Fase 1: la reconstrucción de los trades #42–#52 y los totales coinciden con la base de datos.
+> - «17 de 17 trades de menos de 15 min fueron perdedores» depende del límite: el #30 duró exactamente 15.0 min y ganó +$1.59. Con el límite estricto (<15 min) la base de datos da 18 trades, 1 ganador, −$87.41 netos.
+> - Las comisiones de la Fase 1 suponen taker en entrada y salida (0.10% ida y vuelta); era simulación en paper.
+
 > **Fecha y Hora de la Auditoría:** 25 de Noviembre de 2026 — 08:34 UTC  
 > **Tiempo de Ejecución Continua:** **107 horas y 59 minutos (388,834 segundos / ~6,480 ciclos)**  
 > **Exchange Auditado:** Kraken Futures (`kraken` / Contrato: `PF_XBTUSD`)  
@@ -192,5 +199,5 @@ timeline
 
 ---
 
-*Para consultar el informe auditado de las primeras 24 horas, visita [INFORME_FINAL_24H_KRAKEN.md](file:///home/jony/.gemini/antigravity-cli/brain/9c36b933-5f61-4f58-b11e-966320955050/INFORME_FINAL_24H_KRAKEN.md).*  
-*Para la auditoría inicial de 22 trades, visita [AUDITORIA_CUANTITATIVA_KRAKEN.md](file:///home/jony/.gemini/antigravity-cli/brain/9c36b933-5f61-4f58-b11e-966320955050/AUDITORIA_CUANTITATIVA_KRAKEN.md).*
+*Para consultar el informe auditado de las primeras 24 horas, visita [INFORME_FINAL_24H_KRAKEN.md](INFORME_FINAL_24H_KRAKEN.md).*  
+*Para la auditoría inicial de 22 trades, visita [AUDITORIA_CUANTITATIVA_KRAKEN.md](AUDITORIA_CUANTITATIVA_KRAKEN.md).*

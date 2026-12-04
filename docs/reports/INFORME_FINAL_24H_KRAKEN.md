@@ -1,4 +1,14 @@
 # 🏆 INFORME FINAL AUDITADO: Prueba de 24 Horas en Kraken Futures
+
+> [!WARNING]
+> **Revisión del 2026-12-04 — cifras contrastadas con PostgreSQL (`trades`, `positions`, `experiment_cohorts`) y con los fills de Kraken.** El texto original se conserva debajo sin cambios.
+>
+> - **Conclusión superada.** «Listo para trading real» se basaba en 12 trades. Con 22 trades la auditoría cuantitativa aún daba ventaja positiva, pero con 51 el informe forense mostró profit factor neto 0.84 y esperanza −$0.91 por trade. La Fase 1 terminó con −$51.80 en 52 trades.
+> - Esta prueba arrancó con el capital reiniciado tras una prueba previa negativa (−3.91%, ver `INFORME_RENDIMIENTO_ATLAS_KRAKEN.md`).
+> - La columna «PnL Bruto» es incorrecta (parece neto + una sola comisión). Valores reales #1–#12: −0.8428, +0.4290, +2.3920, +34.7616, +14.9454, −1.9440, −5.9220, −4.8756, +0.6156, +25.5000, +24.3920, −11.1938 = **+$78.26 bruto**, $8.14 de comisiones, +$70.12 neto. Las columnas de PnL neto son correctas.
+> - «Drawdown máximo 0.00%» sólo es cierto respecto al capital inicial; desde el máximo realizado ($1,081.89 tras el #11) hubo −1.09% en el #12.
+> - La recomendación de mantener la posición #13 (+10% flotante) no se cumplió: cerró en $58,825 con **−$11.99** tras 785 min.
+> - Los motivos de cierre («SL Ejecutado», «Pérdida Controlada») son interpretaciones: en la base de datos los 52 trades de la Fase 1 figuran como `NORMAL_CLOSE`.
 ### *Atlas AI Trading v2.2 PRO — Arquitectura Multi-Agente Desacoplada*
 
 > **Período de la Prueba:** 20 de Noviembre de 2026, 20:39 UTC — 21 de Noviembre de 2026, 21:24 UTC  

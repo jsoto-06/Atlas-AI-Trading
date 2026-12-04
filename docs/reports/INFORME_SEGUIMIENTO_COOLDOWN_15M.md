@@ -1,5 +1,13 @@
 # 📊 Informe de Seguimiento Consolidado: ATLAS — Experimento Cooldown 15M (Kraken Futures)
 
+> [!WARNING]
+> **Revisión del 2026-12-04 — cifras contrastadas con PostgreSQL (`trades`, `positions`, `experiment_cohorts`) y con los fills de Kraken.** El texto original se conserva debajo sin cambios.
+>
+> - **Win rate inflado por las salidas parciales.** Las 17 filas son **10 posiciones**: 5 ganadoras y 5 perdedoras (**50%**, no 64.71%), profit factor 1.86, ganancia media +$3.92, pérdida media −$2.11, neto +$9.04. La muestra para Kelly era 10/20, no 17/20. Corregido en el código el 2026-12-04 (una posición = un trade).
+> - La reducción de comisiones del «−86%» compara comisión por registro con un nocional medio mucho menor ($414 frente a $1,203). En tasa sobre el nocional la caída es del 0.100% al 0.054% (**−46%**).
+> - La prueba incluyó intervenciones: cierre manual del #88, reconstrucción del contenedor a las 13:52 UTC y dos reactivaciones manuales de la cohorte.
+> - **Fue el último informe antes de operar con dinero real:** la Fase 2 se cerró el 2026-11-28 a las 16:07 UTC y en ese mismo minuto empezó `LIVE_KRAKEN_20USD`, con 10 posiciones de muestra. No hay ningún documento que justifique ese paso. Resultados en `INFORME_COHORTE_REAL_KRAKEN_20USD.md`.
+
 > **Última Actualización:** 28 de Noviembre de 2026 — 15:14 UTC (Seguimiento #26 / Iteración 27)  
 > **Cohorte Activa:** `PHASE_2_COOLDOWN_15M` (`ACTIVE`)  
 > **Exchange / Contrato:** Kraken Futures (`BTC/USDT` / `PF_XBTUSD`)  
