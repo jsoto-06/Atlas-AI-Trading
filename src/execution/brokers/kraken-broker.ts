@@ -1094,9 +1094,29 @@ export class KrakenFuturesBroker extends BaseBroker {
         const pollDelayMs = process.env.NODE_ENV === 'test' ? 5 : 1500;
         for (let attempt = 0; attempt < 3; attempt++) {
           await new Promise((r) => setTimeout(r, pollDelayMs));
-          const check = await this.getOrderByClientOid(request.simbolo, clientOrderId, orderId);
+          let check: Awaited<ReturnType<typeof this.getOrderByClientOid>> = null;
+          try {
+            check = await this.getOrderByClientOid(request.simbolo, clientOrderId, orderId);
+          } catch (checkErr: any) {
+            // Un fallo de consulta NO debe escapar: el reintento externo reenviaría la orden.
+            console.warn(`[KrakenFuturesBroker] Consulta de estado fallida (intento ${attempt + 1}): ${checkErr.message}`);
+            continue;
+          }
           const checkState = String(check?.state || check?.status || '').toLowerCase();
-          if (checkState === 'filled' || checkState === 'partiallyfilled') {
+          if (checkState === 'partiallyfilled') {
+            // Ejecución parcial: cancelar el resto para que no se ejecute más tarde sin protección
+            // y tomar el tamaño real de los fills.
+            await this.cancelOrderDetailed(orderId || clientOrderId, clientOrderId);
+            let fills: { size: number; avgPrice: number } | null = null;
+            try {
+              fills = await this.findFillsForOrder(clientOrderId, orderId);
+            } catch {}
+            finalStatus = 'filled';
+            priceExecuted = fills?.avgPrice ?? (check?.priceAvg ? parseFloat(check.priceAvg) : priceExecuted);
+            sizeExecuted = fills?.size ?? (check?.size ? parseFloat(check.size) : sizeExecuted);
+            break;
+          }
+          if (checkState === 'filled') {
             finalStatus = checkState;
             if (check?.priceAvg && parseFloat(check.priceAvg) > 0) {
               priceExecuted = parseFloat(check.priceAvg);
@@ -1912,51 +1932,51 @@ export class KrakenFuturesBroker extends BaseBroker {
       return null;
     }
 
+    // Sólo endpoints verificados contra la API real: /fills (ejecutada) y /openorders (viva en el libro).
+    // /orders/status no devuelve órdenes ya ejecutadas, por eso no se usa.
+    const matches = (o: { cliOrdId?: string; order_id?: string; orderId?: string }) =>
+      (!!clientOid && o.cliOrdId === clientOid) || (!!orderId && (o.order_id === orderId || o.orderId === orderId));
+
     try {
-      console.log(`[KrakenFuturesBroker] Consultando estado de orden por cliOrdId (${clientOid})...`);
-      const params: any = clientOid ? { cliOrdId: clientOid } : { orderId };
-      const res = await this.sendSignedRequest('GET', '/orders/status', params);
-
-      // Kraken Futures devuelve { result: 'success', orders: [...] } o { result: 'success', order: {...} }
-      const ord = res?.order || (Array.isArray(res?.orders) && res.orders.length > 0 ? res.orders[0] : null);
-
-      if (ord) {
+      console.log(`[KrakenFuturesBroker] Consultando estado de orden ${clientOid || orderId} (fills / openorders)...`);
+      const fill = await this.findFillsForOrder(clientOid, orderId);
+      if (fill) {
+        // La ejecución puede ser parcial: si además sigue viva en el libro, se informa como parcial.
+        const open = (await this.getOpenOrders(symbol)).find((o) => matches(o as any));
+        const filledFully = !open;
+        const fillsRes = await this.sendSignedRequest('GET', '/fills');
+        const anyFill = (fillsRes?.fills || []).find((f: any) => matches(f));
         return {
-          orderId: ord.orderId || ord.order_id || orderId,
-          clientOid: ord.cliOrdId || ord.clientOid || clientOid,
-          symbol: ord.symbol,
-          state: ord.status || ord.state,
-          status: ord.status || ord.state,
-          price: ord.price?.toString(),
-          priceAvg: ord.avgPrice?.toString() || ord.priceAvg?.toString() || ord.price?.toString(),
-          size: ord.size?.toString() || ord.filledSize?.toString() || ord.amount?.toString()
+          orderId: anyFill?.order_id || orderId || clientOid,
+          clientOid: anyFill?.cliOrdId || clientOid,
+          symbol: anyFill?.symbol || symbol,
+          state: filledFully ? 'filled' : 'partiallyfilled',
+          status: filledFully ? 'filled' : 'partiallyfilled',
+          price: fill.avgPrice.toString(),
+          priceAvg: fill.avgPrice.toString(),
+          size: fill.size.toString()
         };
       }
 
-      // Fallback: Si no está en /orders/status (ej. orden completada que pasó inmediatamente a fills), consultar /fills
-      try {
-        const fillsRes = await this.sendSignedRequest('GET', '/fills');
-        const fill = fillsRes?.fills?.find(
-          (f: any) => (clientOid && f.cliOrdId === clientOid) || (orderId && f.order_id === orderId)
-        );
-        if (fill) {
-          return {
-            orderId: fill.order_id || orderId,
-            clientOid: fill.cliOrdId || clientOid,
-            symbol: fill.symbol || symbol,
-            state: 'filled',
-            status: 'filled',
-            price: fill.price?.toString(),
-            priceAvg: fill.price?.toString(),
-            size: fill.size?.toString()
-          };
-        }
-      } catch {}
+      const open = (await this.getOpenOrders(symbol)).find((o) => matches(o as any));
+      if (open) {
+        return {
+          orderId: open.orderId,
+          clientOid: open.cliOrdId || clientOid,
+          symbol: open.symbol,
+          state: 'open',
+          status: 'open',
+          price: (open.limitPrice ?? open.stopPrice)?.toString(),
+          priceAvg: undefined,
+          size: undefined
+        };
+      }
 
       return null;
     } catch (err: any) {
-      console.warn(`[KrakenFuturesBroker] Orden con cliOrdId (${clientOid}) no encontrada: ${err.message}`);
-      return null;
+      // Error de red/API: se propaga para que el llamador no lo confunda con "orden inexistente".
+      console.warn(`[KrakenFuturesBroker] No se pudo consultar la orden ${clientOid || orderId}: ${err.message}`);
+      throw err;
     }
   }
 

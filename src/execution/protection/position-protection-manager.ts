@@ -103,6 +103,8 @@ export class PositionProtectionManager {
           protectionMethod: protection.calculationMethod,
           slOrderId: protection.slOrderId || null,
           tpOrderId: protection.tpOrderId || null,
+          ladderStage: protection.ladderStage || null,
+          initialStopLoss: protection.initialStopLoss && protection.initialStopLoss > 0 ? protection.initialStopLoss.toString() : null,
           lastProtectionValidation: new Date(protection.lastValidated),
           updatedAt: new Date()
         }).where(eq(positions.id, protection.positionId));
@@ -380,6 +382,10 @@ export class PositionProtectionManager {
           lastProtectionValidation: new Date(),
           updatedAt: new Date(),
         };
+        if (protection.ladderStage) updateSet.ladderStage = protection.ladderStage;
+        if (protection.initialStopLoss && protection.initialStopLoss > 0) {
+          updateSet.initialStopLoss = protection.initialStopLoss.toString();
+        }
         if (remainingContracts !== undefined && remainingContracts > 0) {
           updateSet.contracts = remainingContracts.toString();
           if (remainingContracts >= 1) {
@@ -676,10 +682,10 @@ export class PositionProtectionManager {
   }
 
   /**
-   * Reconstruye una protección desde una fila de `positions`.
-   * La etapa del ladder no se persiste: si el SL ya está en zona de ganancia (>= entrada en LONG,
-   * <= entrada en SHORT) sólo puede deberse a un movimiento a breakeven/trailing, así que se infiere
-   * un bloqueo de ganancia para no marcar como inválida una protección correcta tras un reinicio.
+   * Reconstruye una protección desde una fila de `positions`, incluida la etapa del ladder y el SL inicial
+   * (columnas ladder_stage / initial_stop_loss). En filas anteriores a esas columnas, si el SL ya está en zona
+   * de ganancia (>= entrada en LONG, <= entrada en SHORT) se infiere un bloqueo de ganancia para no marcar como
+   * inválida una protección correcta tras un reinicio.
    */
   private protectionFromDbRow(p: any): PositionProtection {
     const side = p.side as 'LONG' | 'SHORT';
@@ -687,6 +693,9 @@ export class PositionProtectionManager {
     const stopLoss = p.stopLoss ? parseFloat(p.stopLoss) : 0;
     const slInProfit =
       stopLoss > 0 && entryPrice > 0 && (side === 'LONG' ? stopLoss >= entryPrice : stopLoss <= entryPrice);
+    const VALID_STAGES: LadderStage[] = ['INITIAL', 'PARTIAL_1_DONE', 'BE_LOCKED', 'PARTIAL_2_DONE', 'CHAND_LADDER'];
+    const ladderStage = VALID_STAGES.includes(p.ladderStage) ? (p.ladderStage as LadderStage) : undefined;
+    const initialStopLoss = p.initialStopLoss ? parseFloat(p.initialStopLoss) : undefined;
 
     return {
       positionId: p.id,
@@ -702,8 +711,10 @@ export class PositionProtectionManager {
       lastValidated: p.lastProtectionValidation ? p.lastProtectionValidation.getTime() : Date.now(),
       slOrderId: p.slOrderId || undefined,
       tpOrderId: p.tpOrderId || undefined,
-      // No se toca ladderStage (cambiaría la lógica del ladder tras un reinicio); sólo se marca para la validación.
-      inferredProfitLock: slInProfit,
+      ladderStage,
+      initialStopLoss: initialStopLoss && initialStopLoss > 0 ? initialStopLoss : undefined,
+      // Sólo para filas sin etapa guardada: evita marcar como inválido un SL ya movido a breakeven.
+      inferredProfitLock: ladderStage ? undefined : slInProfit,
       // Se desconoce a qué nivel está el stop en el exchange: se fuerza una sincronización en el próximo ajuste.
       exchangeStopLoss: undefined
     };

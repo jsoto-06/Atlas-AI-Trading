@@ -7,7 +7,7 @@
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.8+-3178C6?style=for-the-badge&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![Vite](https://img.shields.io/badge/Vite-6.0+-646CFF?style=for-the-badge&logo=vite&logoColor=white)](https://vitejs.dev/)
 [![React](https://img.shields.io/badge/React-19.0+-61DAFB?style=for-the-badge&logo=react&logoColor=black)](https://reactjs.org/)
-[![Vitest](https://img.shields.io/badge/Vitest-3.2+_(131/131_PASSED)-6E9F18?style=for-the-badge&logo=vitest&logoColor=white)](https://vitest.dev/)
+[![Vitest](https://img.shields.io/badge/Vitest-3.2+_(182/182_PASSED)-6E9F18?style=for-the-badge&logo=vitest&logoColor=white)](https://vitest.dev/)
 [![Hyperliquid](https://img.shields.io/badge/Hyperliquid-L1_DEX_Web3-00FFA3?style=for-the-badge&logo=ethereum&logoColor=black)](https://hyperliquid.xyz/)
 [![Kraken Futures](https://img.shields.io/badge/Kraken-Futures_API_v3-5844ED?style=for-the-badge&logo=kraken&logoColor=white)](https://futures.kraken.com/)
 [![Bitget](https://img.shields.io/badge/Bitget-Futures_V2-00F2FE?style=for-the-badge&logo=crypto&logoColor=black)](https://www.bitget.com/)
@@ -20,6 +20,18 @@
 [English Documentation](#-english-documentation) • [Manual en Español](#-documentación-y-manual-en-español) • [Test Suite & Audit Proofs](#-automated-testing--audit-proofs)
 
 </div>
+
+---
+
+> [!IMPORTANT]
+> **Estado actual (2026-12-04).** La infraestructura de ejecución está revisada y corregida (protección en el exchange, contabilidad con fills reales, seguridad), pero **la estrategia no ha demostrado ventaja estadística**:
+> - Cohorte real `LIVE_KRAKEN_20USD`: 20 trades, profit factor 0.73, −$0.20 (−0.99%). En pausa desde el 2026-12-03.
+> - Paper `PHASE_1_BASELINE`: 52 trades, profit factor 0.82, −$51.80.
+> - Backtest walk-forward de 120 días (BTC y ETH, 15 min y 1 h, 3 variantes de salida): las 12 combinaciones pierden en el acumulado.
+>
+> No operes con dinero real hasta que una variante supere en paper el criterio que fijes (por ejemplo ≥100 posiciones, profit factor neto ≥1.2, drawdown <10%). Detalle en [`docs/reports/INFORME_CONSOLIDADO_PARA_CLAUDE.md`](docs/reports/INFORME_CONSOLIDADO_PARA_CLAUDE.md).
+>
+> El entorno demo de Kraken Futures (`demo-futures.kraken.com`) fue retirado por Kraken en julio de 2026: el modo «simulación» del bot ejecuta en local con precios reales.
 
 ---
 
@@ -41,7 +53,7 @@
   - [6. Modos Operativos: ⚡ 15m Intradía vs 🌊 1h Swing](#6-modos-operativos-intradía-vs-swing)
   - [7. Manual Detallado de Usuario y Operador](#7-manual-detallado-de-usuario-y-operador)
 - [📊 Audit & Performance Reports](#-audit--performance-reports--informes-de-auditoría-y-seguimiento)
-- [🧪 Automated Testing & Audit Proofs (131/131 Tests Passed)](#-automated-testing--audit-proofs)
+- [🧪 Automated Testing & Audit Proofs (182/182 Tests Passed)](#-automated-testing--audit-proofs)
 
 ---
 
@@ -358,10 +370,20 @@ docker compose build
 docker compose up -d
 ```
 
-### 📱 Control Operativo y Telemetría
-1. Accede a `http://<ip-de-tu-servidor>:3002` desde cualquier navegador.
-2. La interfaz permite seleccionar el broker activo (`💧 Hyperliquid`, `🐙 Kraken`, `🪙 Bitget`), el par activo (`BTC`, `ETH`, `SOL`) y el modo temporal (`⚡ 15m`, `🌊 1h`).
-3. El planificador en segundo plano (`EngineScheduler`) opera de manera continua 24/7 sin necesidad de mantener el navegador abierto.
+### 📱 Panel de control
+1. Abre `http://<ip-de-tu-servidor>:3002` e introduce el token en **Ajustes**:
+   - `ADMIN_API_TOKEN`: acceso completo (arrancar/parar el motor, configuración, cierre de posición).
+   - `TELEMETRY_READ_TOKEN`: sólo lectura (recomendado para el móvil).
+   Sin token sólo se ve si el servidor está en línea: toda la telemetría está protegida.
+2. Pestañas: **Resumen** (saldo, cohorte, posición y «¿puede abrir operaciones?» con los motivos), **Operaciones** (historial por posición), **Agentes**, **Backtest**, **Registro** (auditoría del servidor) y **Ajustes**.
+3. El motor (`EngineScheduler`) funciona en segundo plano 24/7 sin el navegador abierto. Tras reconstruir el contenedor queda **parado**: hay que arrancarlo desde el panel (en modo real pide confirmación).
+4. Aunque el motor esté en marcha, no abre posiciones si la cohorte activa está en pausa; el Resumen muestra el motivo.
+
+### 🗄️ Copias de seguridad
+`scripts/backup-db.sh [destino] [días]` vuelca PostgreSQL (comprimido, permisos 600) y borra las copias diarias más antiguas que la retención. Para programarlo a diario:
+```bash
+( crontab -l 2>/dev/null; echo '17 3 * * * /ruta/a/Atlas-AI-Trading/scripts/backup-db.sh ~/backups 14 >> ~/backups/backup.log 2>&1' ) | crontab -
+```
 
 ---
 
@@ -396,44 +418,23 @@ ATLAS cuenta con una suite completa de pruebas unitarias, de integración, de co
 npm test
 ```
 
-### 📊 Cobertura Completa: 131/131 Pruebas Pasadas (27 Suites)
+### 📊 Cobertura: 182/182 pruebas en 33 archivos
 
-| Archivo de Prueba | Categoría | Pruebas | Estado |
-| :--- | :--- | :---: | :---: |
-| `tests/execution/bootstrap-drawdown-accounting.test.ts` | **Bootstrap Drawdown & Equity Accounting** | 7 | ✅ PASSED |
-| `tests/execution/phase2-bootstrap-reconciliation.test.ts` | **Cohorts, Reconciliation & Kelly 20-Trade Gate** | 7 | ✅ PASSED |
-| `tests/execution/cooldown-15m.test.ts` | **15m Mandatory Cooldown & FlipGuard** | 7 | ✅ PASSED |
-| `tests/execution/p2-p3-execution-confluence.test.ts` | **Maker L2 Depth, Confluence Filters & Ladder P0-P3** | 5 | ✅ PASSED |
-| `tests/execution/kraken-real-micro-sizing.test.ts` | **Kraken Real Micro-Sizing ($20 Account) & Polling** | 8 | ✅ PASSED |
-| `tests/execution/intraday-symmetry.test.ts` | **15m Intraday BTC-Centric & LONG/SHORT Symmetry** | 2 | ✅ PASSED |
-| `tests/execution/correlation-agent.test.ts` | **Correlation Directional Benchmark Scoring** | 2 | ✅ PASSED |
-| `tests/frontend/position-metrics.test.ts` | **Frontend Position Notional & Unit Normalization** | 3 | ✅ PASSED |
-| `tests/market-data/unified-market-data.test.ts` | **Market Data Provider Architecture** | 4 | ✅ PASSED |
-| `tests/protection/unified-protection.test.ts` | **Position Protection & Dynamic ATR** | 4 | ✅ PASSED |
-| `tests/protection/reparacion2-3-risk-validation.test.ts` | **OCO Lifecycle, Mutex & Risk Validation** | 12 | ✅ PASSED |
-| `tests/reconciliation/kraken-persistence.test.ts` | **Kraken PostgreSQL Persistence & Sync** | 4 | ✅ PASSED |
-| `tests/broker/kraken-broker.test.ts` | **Kraken Futures API Integration** | 8 | ✅ PASSED |
-| `tests/broker/hyperliquid-broker.test.ts` | **Hyperliquid L1 DEX Web3 Integration** | 5 | ✅ PASSED |
-| `tests/broker/bitget-broker.test.ts` | **Bitget Futures v2 Mix Integration** | 2 | ✅ PASSED |
-| `tests/orders/order-no-duplicate-on-network-timeout.test.ts` | **Order Idempotency (Network Timeout)** | 1 | ✅ PASSED |
-| `tests/orders/order-db-failure-blocks-execution.test.ts` | **Fail-Closed DB Disconnect Protection** | 2 | ✅ PASSED |
-| `tests/orders/order-router.test.ts` | **Broker Routing & Execution Dispatch** | 2 | ✅ PASSED |
-| `tests/orders/concurrency-signals.test.ts` | **Signal Queue Concurrency Lock** | 1 | ✅ PASSED |
-| `tests/positions/position-state-machine.test.ts` | **Position State Transitions** | 3 | ✅ PASSED |
-| `tests/security/risk-bypass.test.ts` | **Endpoint Security & Risk Bypass Blocking** | 2 | ✅ PASSED |
-| `tests/backtest/engine.test.ts` | **Quantitative Backtest Engine** | 8 | ✅ PASSED |
-| `tests/backtest/capital-blowup.test.ts` | **Capital Blowup Prevention** | 5 | ✅ PASSED |
-| `tests/backtest/market-data-pagination.test.ts` | **Historical Candle Pagination** | 4 | ✅ PASSED |
-| `tests/backtest/math-consistency.test.ts` | **Mathematical Consistency & Invariants** | 9 | ✅ PASSED |
-| `tests/backtest/reproducibility.test.ts` | **Deterministic Reproducibility** | 9 | ✅ PASSED |
-| `tests/core/startup-reconciliation-flow.test.ts` | **Startup Reconciliation Flow** | 3 | ✅ PASSED |
-| **TOTAL** | **27 Test Files** | **131 Tests** | **✅ 100% PASSED** |
+| Área | Archivos | Qué cubre |
+| :--- | :--- | :--- |
+| Protección y ejecución en Kraken | `tests/protection/*`, `tests/execution/kraken-real-micro-sizing.test.ts` | Post-only ejecutada durante la cancelación, validación de SL/TP contra `/openorders`, reemplazo del SL en el exchange, ladder y SL inicial persistidos, OCO |
+| Contabilidad y cohortes | `tests/reconciliation/*`, `tests/execution/bootstrap-*`, `tests/execution/phase2-*` | PnL con fills reales (maker/taker), una posición = un trade, integridad de capital en modo real, drawdown y gate de 20 trades |
+| Seguridad y riesgo | `tests/security/*`, `tests/orders/*` | Telemetría con token, apalancamiento fijado en el exchange, errores de saldo que bloquean, tamaño mínimo, idempotencia y fallos de DB |
+| Cooldown y anti-flip | `tests/execution/cooldown-15m.test.ts`, `tests/protection/ladder-cooldown-persistence.test.ts` | Cooldown de 15 min persistido y bloqueo si no se puede verificar |
+| Backtest | `tests/backtest/*` | Entrada en la vela siguiente, SL a su nivel con deslizamiento, time-stop configurable, dimensionado independiente del capital, paginación histórica |
+| Brokers y datos de mercado | `tests/broker/*`, `tests/market-data/*` | Kraken, Bitget e Hyperliquid; proveedor de datos unificado |
+| Panel | `tests/frontend/*` | Las vistas se renderizan sólo con datos reales |
 
 ### Principales Salvaguardas Verificadas en las Pruebas:
 1. **Desacoplamiento de Datos de Mercado:** El `MarketDataFactory` entrega datos nativos de cada exchange sin contaminación cruzada.
 2. **Protección Asimétrica OCO:** La ejecución de un Stop Loss cancela instantáneamente el Take Profit huérfano, y viceversa, con locks de exclusión mutua (`protectionMutexes`).
 3. **Persistencia Atómica de Kraken:** Registro transaccional en PostgreSQL para órdenes, aperturas y cierres sin pérdidas de sincronía.
-4. **Cálculo Exacto de Tarifas:** Comisiones nominales de 0.05% de entrada y 0.05% de salida aplicadas fielmente sobre el nocional operado.
+4. **Comisiones reales:** en modo real el PnL se calcula con los fills de Kraken (0.02% maker / 0.05% taker por fill).
 5. **Idempotencia Criptográfica:** El `clientOid` inmutable previene duplicación de órdenes en caídas de red.
 6. **Persistencia Fail-Closed:** Caídas en la base de datos abortan el 100% de las órdenes antes de tocar el broker.
 

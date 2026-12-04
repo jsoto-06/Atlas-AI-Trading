@@ -244,6 +244,9 @@ export const positions = pgTable('positions', {
   slOrderId: text('sl_order_id'),
   tpOrderId: text('tp_order_id'),
   lastProtectionValidation: timestamp('last_protection_validation'),
+  // Estado del ladder P0–P3 (sobrevive a reinicios): etapa y SL inicial para calcular R correctamente.
+  ladderStage: text('ladder_stage'),
+  initialStopLoss: numeric('initial_stop_loss', { precision: 20, scale: 8 }),
   openedAt: timestamp('opened_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
   closedAt: timestamp('closed_at'),

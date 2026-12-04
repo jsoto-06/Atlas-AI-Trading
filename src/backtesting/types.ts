@@ -29,6 +29,8 @@ export interface BacktestConfig {
    * y time-stop a los 90 min si la posición nunca llegó a +0.5R.
    */
   readonly live_exit_rules?: boolean;
+  /** Minutos del time-stop (por defecto 90, como en vivo). 0 lo desactiva. */
+  readonly time_stop_minutes?: number;
 }
 
 /**
