@@ -1495,7 +1495,10 @@ export class KrakenFuturesBroker extends BaseBroker {
         const flex = res.accounts.flex;
         const availableBalance = parseFloat(flex.availableMargin || '0');
         const lockedMargin = parseFloat(flex.initialMargin || '0');
-        const unrealizedPnl = parseFloat(flex.unrealizedPnl || '0');
+        // La cuenta flex de Kraken no expone `unrealizedPnl`: el PnL abierto llega como `totalUnrealized`
+        // (pnl + funding no realizado). Leer un campo inexistente daba 0 y la equity "realizada" incluía
+        // el beneficio abierto, lo que disparaba falsas discrepancias de capital con posición abierta.
+        const unrealizedPnl = krakenFlexUnrealizedPnl(flex);
         const totalEquity = parseFloat(
           flex.portfolioValue || flex.marginEquity || (availableBalance + lockedMargin + unrealizedPnl).toString()
         );
@@ -2511,4 +2514,21 @@ export class KrakenFuturesBroker extends BaseBroker {
       errors: errors.length > 0 ? errors : undefined
     };
   }
+}
+
+/**
+ * PnL no realizado de una cuenta flex (multi-collateral) de Kraken Futures:
+ * `totalUnrealized`, o `pnl + unrealizedFunding`, o el legado `unrealizedPnl`.
+ */
+export function krakenFlexUnrealizedPnl(flex: any): number {
+  const num = (v: any) => {
+    const n = parseFloat(v);
+    return Number.isFinite(n) ? n : null;
+  };
+  const total = num(flex?.totalUnrealized);
+  if (total !== null) return total;
+  const pnl = num(flex?.pnl);
+  const funding = num(flex?.unrealizedFunding);
+  if (pnl !== null || funding !== null) return (pnl ?? 0) + (funding ?? 0);
+  return num(flex?.unrealizedPnl) ?? 0;
 }
