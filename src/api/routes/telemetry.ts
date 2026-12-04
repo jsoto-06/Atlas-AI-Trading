@@ -11,7 +11,7 @@ import { settings, learningPerformance, trades, auditLogs, orders } from '../../
 
 import { Blackboard } from '../../core/blackboard.ts';
 import { MetricsCalculator } from '../../analytics/metrics-calculator.ts';
-import { eq, desc, and } from 'drizzle-orm';
+import { eq, desc, and, ne } from 'drizzle-orm';
 import { BrokerFactory } from '../../execution/brokers/broker-factory.ts';
 import { ExperimentCohortManager } from '../../core/experiment-cohort-manager.ts';
 import { PaperAccountLedger } from '../../execution/paper-account-ledger.ts';
@@ -639,6 +639,13 @@ export const telemetryRoutes: FastifyPluginAsync = async (fastify: FastifyInstan
         logs = await db
           .select()
           .from(auditLogs)
+          // important=1: excluye las trazas rutinarias de cada ciclo (DEBUG y orquestador), que son
+          // la gran mayoría de filas y dejarían fuera del límite los eventos relevantes.
+          .where(
+            (request.query as any)?.important === '1'
+              ? and(ne(auditLogs.level, 'DEBUG'), ne(auditLogs.agentName, 'Orchestrator'))
+              : undefined
+          )
           .orderBy(desc(auditLogs.timestamp))
           .limit(limit);
       } catch (e) {
