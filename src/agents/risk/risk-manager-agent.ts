@@ -149,6 +149,9 @@ export class RiskManagerAgent extends BaseAgent {
     // Intentar sincronizar el capital de la cuenta con la equity real en el broker activo (solo en trading en vivo)
     let activeBroker: any = null;
     let liveAccountState: { availableBalance: number; lockedMargin: number; unrealizedPnl: number; totalEquity: number; asset: string } | null = null;
+    let accountQueryError: string | null = null;
+    // Fuera de los tests unitarios, cualquier dato de riesgo no verificable bloquea la operación (fail-closed).
+    const failClosed = process.env.NODE_ENV !== 'test' || process.env.STRICT_DB_PERSISTENCE === 'true';
     if (!isBacktest) {
       try {
         activeBroker = (await import('../../execution/brokers/broker-factory.ts')).BrokerFactory.getDefaultBroker();
@@ -182,9 +185,20 @@ export class RiskManagerAgent extends BaseAgent {
         } else {
           activeBroker = null;
         }
-      } catch (balErr) {
-        // Mantiene el fallback configurado
+      } catch (balErr: any) {
+        // Antes se seguía con el capital por defecto de la configuración (p. ej. $10,000), dimensionando con
+        // un saldo inventado. Ahora el error se registra y bloquea la operación más abajo.
+        accountQueryError = balErr?.message || String(balErr);
       }
+    }
+
+    if (accountQueryError && failClosed) {
+      this.bloquearPorSeguridad(
+        symbol,
+        timeframe,
+        `No se pudo verificar el saldo/equity real en el broker (${accountQueryError}). Sin datos de capital no se dimensiona ninguna orden.`
+      );
+      return;
     }
 
     const activeCohortId = ExperimentCohortManager.getActiveCohortId();
@@ -242,8 +256,17 @@ export class RiskManagerAgent extends BaseAgent {
 
           console.log(`[RiskManagerAgent] Drawdown real calculado para userId ${userId} (cohorte: ${activeCohort?.cohortId || 'GLOBAL'}): Diario USD: ${currentDailyDrawdownUSD.toFixed(4)}, Histórico USD: ${currentTotalDrawdownUSD.toFixed(4)}`);
         }
-      } catch (dbError) {
-        console.warn('[RiskManagerAgent] DB no disponible en entorno local. Asumiendo $0 drawdown inicial.');
+      } catch (dbError: any) {
+        if (failClosed) {
+          // Asumir drawdown 0 cuando la DB no responde desactivaría los límites de pérdida justo cuando no se pueden verificar.
+          this.bloquearPorSeguridad(
+            symbol,
+            timeframe,
+            `No se pudo calcular el drawdown desde PostgreSQL (${dbError?.message || dbError}). Límites de pérdida no verificables.`
+          );
+          return;
+        }
+        console.warn('[RiskManagerAgent] DB no disponible en tests unitarios. Asumiendo $0 drawdown inicial.');
         currentDailyDrawdownUSD = 0;
         currentTotalDrawdownUSD = 0;
       }
@@ -570,19 +593,21 @@ export class RiskManagerAgent extends BaseAgent {
                   .from(trades)
                   .where(tradeFilter);
 
-                if (closedUserTrades.length >= 20) {
-                  const wins = closedUserTrades.filter(t => (t.pnl ? parseFloat(t.pnl) : 0) > 0);
-                  const losses = closedUserTrades.filter(t => (t.pnl ? parseFloat(t.pnl) : 0) < 0);
-                  empiricalWinRate = wins.length / closedUserTrades.length;
+                // Una posición = un trade (las salidas parciales se suman a su posición).
+                const positionResults = ExperimentCohortManager.aggregateClosedTradesByPosition(closedUserTrades);
+                if (positionResults.length >= 20) {
+                  const wins = positionResults.filter(p => p.net > 0);
+                  const losses = positionResults.filter(p => p.net < 0);
+                  empiricalWinRate = wins.length / positionResults.length;
 
                   if (wins.length > 0 && losses.length > 0) {
-                    const avgWinNet = wins.reduce((s, t) => s + parseFloat(t.pnl || '0'), 0) / wins.length;
-                    const avgLossNet = losses.reduce((s, t) => s + Math.abs(parseFloat(t.pnl || '0')), 0) / losses.length;
+                    const avgWinNet = wins.reduce((s, p) => s + p.net, 0) / wins.length;
+                    const avgLossNet = losses.reduce((s, p) => s + Math.abs(p.net), 0) / losses.length;
                     if (avgLossNet > 0) {
                       observedNetPayoffRatio = Number((avgWinNet / avgLossNet).toFixed(4));
                     }
                   }
-                  console.log(`[RiskManagerAgent] Tasa de acierto empírica calculada en base a ${closedUserTrades.length} trades: ${(empiricalWinRate * 100).toFixed(2)}%`);
+                  console.log(`[RiskManagerAgent] Tasa de acierto empírica calculada en base a ${positionResults.length} posiciones (${closedUserTrades.length} salidas): ${(empiricalWinRate * 100).toFixed(2)}%`);
                 }
               }
             } catch {

@@ -1,5 +1,14 @@
 # 🔬 Auditoría Cuantitativa Independiente: Atlas AI Trading en Kraken Futures
 
+> [!WARNING]
+> **Revisión del 2026-12-04 — cifras contrastadas con PostgreSQL (`trades`, `positions`, `experiment_cohorts`) y con los fills de Kraken.** El texto original se conserva debajo sin cambios.
+>
+> - **Conclusión superada.** El veredicto «ventaja estadística: SÍ» y «apto para piloto real» se basaba en 22 trades. Dos días después (51 trades) el profit factor neto era 0.84 y la esperanza −$0.91 por trade (`AUDITORIA_FORENSE_FALLOS_ESTRATEGIA.md`).
+> - Las cifras de los trades #1–#22 coinciden con la base de datos.
+> - El ahorro de «más de $65» por cierres anticipados (§7) es contrafactual: no considera las veces en que el cierre anticipado cortó operaciones que habrían ganado.
+> - El trade #22 perdió el **2.52%** del equity del momento, por encima del tope del 2% por operación que declara el README. Más adelante también lo superaron el #41 (−2.16%) y el #46 (−2.46%).
+> - La recomendación del §9 (órdenes stop nativas en el exchange) se implementó después; el movimiento del SL en el exchange al ajustar el ladder se corrigió el 2026-12-04.
+
 > **Fecha de Auditoría:** 23 de Noviembre de 2026 — 13:50 UTC  
 > **Horizonte Operativo Auditado:** **65 horas y 15 minutos continuos** (3,915 ciclos evaluados a 1 ciclo/minuto)  
 > **Contrato y Mercado:** `PF_XBTUSD` (Kraken Futures Bitcoin Perpetual)  

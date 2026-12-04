@@ -75,6 +75,12 @@ export class BacktestEngine {
     const leverage = config.leverage || 10;
     const feeRate = config.fee_rate !== undefined ? config.fee_rate : 0.0006;
     const slippageFactor = config.slippage_simulation_factor !== undefined ? config.slippage_simulation_factor : 0.0005;
+    const splitFees = config.maker_fee_rate !== undefined && config.taker_fee_rate !== undefined;
+    const makerFeeRate = splitFees ? (config.maker_fee_rate as number) : feeRate;
+    const takerFeeRate = splitFees ? (config.taker_fee_rate as number) : feeRate;
+    const liveExitRules = config.live_exit_rules !== false;
+    const TIME_STOP_MS = 90 * 60 * 1000;
+    const candleMs = candles.length > 1 ? Math.max(1, candles[1].timestamp - candles[0].timestamp) : 15 * 60 * 1000;
 
     let balance = config.initial_balance;
     let realizedPnLTotal = 0;
@@ -107,6 +113,9 @@ export class BacktestEngine {
       entryTime: number;
       leverage: number;
       cycleId: string;
+      initialStopLoss: number;
+      maxFavorableR: number;
+      breakevenLocked: boolean;
     } | null = null;
 
     let pendingSignalForNextOpen: {
@@ -157,8 +166,8 @@ export class BacktestEngine {
             console.warn(`[BacktestEngine] Orden rechazada (REJECTED_INSUFFICIENT_MARGIN). Requerido: $${marginRequired.toFixed(2)}, Disponible: $${currentAvailableMargin.toFixed(2)}`);
             pendingSignalForNextOpen = null;
           } else {
-            // Deducción inmediata de comisión de entrada (Entry Fee)
-            const entryFee = requestedNotional * feeRate;
+            // Deducción inmediata de comisión de entrada (Entry Fee). En vivo la entrada es Post-Only (maker).
+            const entryFee = requestedNotional * makerFeeRate;
             const slippageCost = openPrice * slippageFactor * quantity;
             
             balance -= entryFee;
@@ -185,7 +194,10 @@ export class BacktestEngine {
               liquidationPrice,
               entryTime: candleTime,
               leverage,
-              cycleId: signalCycleId
+              cycleId: signalCycleId,
+              initialStopLoss: stopLoss,
+              maxFavorableR: 0,
+              breakevenLocked: false
             };
 
             pendingSignalForNextOpen = null;
@@ -201,14 +213,22 @@ export class BacktestEngine {
 
         const { id: tradeId, side, entryPrice, quantity, notional, marginRequired, entryFee, stopLoss, takeProfit, liquidationPrice, entryTime } = openPosition;
 
-        // Evaluación determinista con prioridad: Liquidación > Stop Loss > Take Profit
+        // Evaluación determinista con prioridad: Liquidación > Stop Loss > Take Profit.
+        // Precios de ejecución: una orden stop se ejecuta en su nivel (o en la apertura si la vela abre ya
+        // más allá: gap) más el deslizamiento de una orden a mercado; no en el extremo de la vela, que no
+        // es un precio al que se ejecute un stop. El TP límite se ejecuta en su nivel.
+        const stopFill = (level: number) =>
+          side === 'BUY'
+            ? Math.min(level, openPrice) * (1 - slippageFactor)
+            : Math.max(level, openPrice) * (1 + slippageFactor);
+
         if (side === 'BUY') {
           if (lowPrice <= liquidationPrice) {
-            exitPrice = Math.min(liquidationPrice, lowPrice);
+            exitPrice = Math.min(liquidationPrice, openPrice);
             exitReason = 'LIQUIDATED';
             closedThisCandle = true;
           } else if (lowPrice <= stopLoss) {
-            exitPrice = Math.min(stopLoss, lowPrice);
+            exitPrice = stopFill(stopLoss);
             exitReason = 'STOP_LOSS';
             closedThisCandle = true;
           } else if (highPrice >= takeProfit) {
@@ -218,11 +238,11 @@ export class BacktestEngine {
           }
         } else { // SELL (SHORT)
           if (highPrice >= liquidationPrice) {
-            exitPrice = Math.max(liquidationPrice, highPrice);
+            exitPrice = Math.max(liquidationPrice, openPrice);
             exitReason = 'LIQUIDATED';
             closedThisCandle = true;
           } else if (highPrice >= stopLoss) {
-            exitPrice = Math.max(stopLoss, highPrice);
+            exitPrice = stopFill(stopLoss);
             exitReason = 'STOP_LOSS';
             closedThisCandle = true;
           } else if (lowPrice <= takeProfit) {
@@ -232,15 +252,41 @@ export class BacktestEngine {
           }
         }
 
-        // Si SL y TP se cruzan simultáneamente en la misma vela (extrema volatilidad), Stop Loss toma prioridad
+        // Si SL y TP se cruzan en la misma vela no se sabe el orden intravela: se asume el SL (conservador).
         if (side === 'BUY' && lowPrice <= stopLoss && highPrice >= takeProfit && exitReason !== 'LIQUIDATED') {
-          exitPrice = stopLoss;
+          exitPrice = stopFill(stopLoss);
           exitReason = 'STOP_LOSS';
           closedThisCandle = true;
         } else if (side === 'SELL' && highPrice >= stopLoss && lowPrice <= takeProfit && exitReason !== 'LIQUIDATED') {
-          exitPrice = stopLoss;
+          exitPrice = stopFill(stopLoss);
           exitReason = 'STOP_LOSS';
           closedThisCandle = true;
+        }
+
+        // Reglas de salida del motor en vivo (aplicadas al cierre de la vela; afectan a las velas siguientes)
+        if (!closedThisCandle && liveExitRules) {
+          const rDistance = Math.abs(entryPrice - openPosition.initialStopLoss);
+          if (rDistance > 0) {
+            const favorableExtreme = side === 'BUY' ? highPrice - entryPrice : entryPrice - lowPrice;
+            openPosition.maxFavorableR = Math.max(openPosition.maxFavorableR, favorableExtreme / rDistance);
+
+            // P0/P1: a +1R el SL pasa a breakeven + 0.12% (comisiones), como evaluateLadderStep en vivo.
+            if (!openPosition.breakevenLocked && openPosition.maxFavorableR >= 1) {
+              const beLevel = side === 'BUY' ? entryPrice * 1.0012 : entryPrice * 0.9988;
+              openPosition.stopLoss = side === 'BUY'
+                ? Math.max(openPosition.stopLoss, beLevel)
+                : Math.min(openPosition.stopLoss, beLevel);
+              openPosition.breakevenLocked = true;
+            }
+
+            // T: time-stop a los 90 min si nunca alcanzó +0.5R (cierre a mercado al cierre de la vela).
+            const heldMs = candleTime + candleMs - entryTime;
+            if (heldMs >= TIME_STOP_MS && openPosition.maxFavorableR < 0.5) {
+              exitPrice = side === 'BUY' ? closePrice * (1 - slippageFactor) : closePrice * (1 + slippageFactor);
+              exitReason = 'TIME_STOP_90M';
+              closedThisCandle = true;
+            }
+          }
         }
 
         // Cierre forzado en la última vela del backtest si aún sigue abierta
@@ -252,7 +298,7 @@ export class BacktestEngine {
 
         if (closedThisCandle) {
           const exitNotional = exitPrice * quantity;
-          const exitFee = exitNotional * feeRate;
+          const exitFee = exitNotional * (exitReason === 'TAKE_PROFIT' ? makerFeeRate : takerFeeRate);
           feesTotal += exitFee;
 
           const direction = side === 'BUY' ? 1 : -1;

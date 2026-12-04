@@ -369,16 +369,20 @@ docker compose up -d
 
 Todos los informes forenses, cuantitativos y de seguimiento en Kraken Futures se encuentran archivados en [`docs/reports/`](docs/reports/):
 
+> Revisión del 2026-12-04: cada informe lleva una nota inicial con sus cifras contrastadas con PostgreSQL y Kraken.
+> **Empieza por el consolidado**: resume los resultados verificados y señala qué conclusiones antiguas están superadas.
+
 | Informe | Contenido |
 | :--- | :--- |
-| [`INFORME_CONSOLIDADO_PARA_CLAUDE.md`](docs/reports/INFORME_CONSOLIDADO_PARA_CLAUDE.md) | Resumen técnico consolidado de arquitectura, errores resueltos y estado del sistema. |
-| [`INFORME_SEGUIMIENTO_COOLDOWN_15M.md`](docs/reports/INFORME_SEGUIMIENTO_COOLDOWN_15M.md) | Evaluación operativa de Fase 2 tras implementar Cooldown 15m y FlipGuard. |
-| [`AUDITORIA_DRAWDOWN_BOOTSTRAP_FASE2.md`](docs/reports/AUDITORIA_DRAWDOWN_BOOTSTRAP_FASE2.md) | Auditoría contable de drawdown en `INITIAL_BOOTSTRAP` y reconciliación de equity. |
-| [`INFORME_SEGUIMIENTO_KRAKEN_24H.md`](docs/reports/INFORME_SEGUIMIENTO_KRAKEN_24H.md) | Seguimiento de operativa 24h en Kraken Futures y análisis de ejecuciones. |
-| [`AUDITORIA_FORENSE_FALLOS_ESTRATEGIA.md`](docs/reports/AUDITORIA_FORENSE_FALLOS_ESTRATEGIA.md) | Análisis forense de fallos de estrategia y causas raíz de pérdidas en Fase 1. |
-| [`AUDITORIA_CUANTITATIVA_KRAKEN.md`](docs/reports/AUDITORIA_CUANTITATIVA_KRAKEN.md) | Auditoría cuantitativa de comisiones, slippage y ratios R:B en Kraken. |
-| [`INFORME_FINAL_24H_KRAKEN.md`](docs/reports/INFORME_FINAL_24H_KRAKEN.md) | Reporte de cierre del primer ciclo completo de 24h en Kraken. |
-| [`INFORME_RENDIMIENTO_ATLAS_KRAKEN.md`](docs/reports/INFORME_RENDIMIENTO_ATLAS_KRAKEN.md) | Primer informe de rendimiento de Atlas acoplado a Kraken Futures. |
+| [`INFORME_CONSOLIDADO_PARA_CLAUDE.md`](docs/reports/INFORME_CONSOLIDADO_PARA_CLAUDE.md) | **Índice y resumen verificado**: cronología, resultados por cohorte y conclusiones vigentes. |
+| [`INFORME_COHORTE_REAL_KRAKEN_20USD.md`](docs/reports/INFORME_COHORTE_REAL_KRAKEN_20USD.md) | Cohorte con **dinero real** (20 trades, −$0.20): ejecución maker/taker, salidas, incidencias de protección. |
+| [`INFORME_SEGUIMIENTO_COOLDOWN_15M.md`](docs/reports/INFORME_SEGUIMIENTO_COOLDOWN_15M.md) | Fase 2 en paper (10 posiciones, +$9.04) tras el cooldown de 15 min y el FlipGuard. |
+| [`AUDITORIA_DRAWDOWN_BOOTSTRAP_FASE2.md`](docs/reports/AUDITORIA_DRAWDOWN_BOOTSTRAP_FASE2.md) | Corrección del falso drawdown del 6.81% (margen contado como pérdida) en `INITIAL_BOOTSTRAP`. |
+| [`INFORME_SEGUIMIENTO_KRAKEN_24H.md`](docs/reports/INFORME_SEGUIMIENTO_KRAKEN_24H.md) | Cierre de la Fase 1 en paper tras 132 h (52 trades, −$51.80). |
+| [`AUDITORIA_FORENSE_FALLOS_ESTRATEGIA.md`](docs/reports/AUDITORIA_FORENSE_FALLOS_ESTRATEGIA.md) | Análisis forense de la Fase 1 (51 trades): comisiones, sobreoperativa y sesgo LONG. |
+| [`AUDITORIA_CUANTITATIVA_KRAKEN.md`](docs/reports/AUDITORIA_CUANTITATIVA_KRAKEN.md) | Auditoría de 22 trades. *Su veredicto de ventaja estadística está superado.* |
+| [`INFORME_FINAL_24H_KRAKEN.md`](docs/reports/INFORME_FINAL_24H_KRAKEN.md) | Primeras 24 h (12 trades). *Su conclusión «listo para real» está superada.* |
+| [`INFORME_RENDIMIENTO_ATLAS_KRAKEN.md`](docs/reports/INFORME_RENDIMIENTO_ATLAS_KRAKEN.md) | Primera prueba en paper (47 trades, −3.91%); sus datos ya no están en la base de datos. |
 | [`AUDITORIA_ATLAS_AI_TRADING.md`](AUDITORIA_ATLAS_AI_TRADING.md) | Auditoría inicial de arquitectura y seguridad del proyecto. |
 | [`ATLAS_AI_TRADING_FIX_REPORT.md`](ATLAS_AI_TRADING_FIX_REPORT.md) | Reporte de correcciones iniciales del motor. |
 

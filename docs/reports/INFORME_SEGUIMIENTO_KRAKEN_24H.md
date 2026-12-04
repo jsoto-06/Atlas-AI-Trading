@@ -1,5 +1,12 @@
 # 📊 Informe Final de Seguimiento #61: Kraken Futures (Hito: ~132 Horas / 5.5 Días Continuos)
 
+> [!WARNING]
+> **Revisión del 2026-12-04 — cifras contrastadas con PostgreSQL (`trades`, `positions`, `experiment_cohorts`) y con los fills de Kraken.** El texto original se conserva debajo sin cambios.
+>
+> - A pesar del nombre, cubre **132 horas (5.5 días)** y el cierre de la Fase 1 (52 trades), no 24 h.
+> - Las cifras (bruto +$10.75, comisiones $62.54, neto −$51.80, máximo $1,098.00 en el #23, drawdown −13.64%) coinciden con la base de datos y con `experiment_cohorts`.
+> - El «0 reinicios» no se puede verificar: `audit_logs` no registra los arranques del motor.
+
 > **Fecha y Hora del Informe:** 26 de Noviembre de 2026 — 08:31 UTC  
 > **Tiempo de Ejecución Continua:** **131 horas y 58 minutos (475,073 segundos / 7,900 ciclos)**  
 > **Exchange Activo:** Kraken Futures (`kraken` / Contrato: `PF_XBTUSD`)  
@@ -64,4 +71,4 @@ flowchart LR
 
 ---
 
-*Consulta el desglose forense completo de los 5 fallos estructurales en [AUDITORIA_FORENSE_FALLOS_ESTRATEGIA.md](file:///home/jony/.gemini/antigravity-cli/brain/9c36b933-5f61-4f58-b11e-966320955050/AUDITORIA_FORENSE_FALLOS_ESTRATEGIA.md).*
+*Consulta el desglose forense completo de los 5 fallos estructurales en [AUDITORIA_FORENSE_FALLOS_ESTRATEGIA.md](AUDITORIA_FORENSE_FALLOS_ESTRATEGIA.md).*

@@ -170,7 +170,7 @@ export class OrderRouter {
               };
             }
             console.log(`[OrderRouter] [ROTACIÓN DE TENDENCIA] Señal contraria detectada (${ladoOrden} vs posición previa ${activeSide}). ${flipEval.reason}. Cerrando posición previa a mercado...`);
-            await this.broker.closePosition(simbolo);
+            await this.broker.closePosition(simbolo, 'SIGNAL_FLIP');
             let stillOpen = false;
             try {
               const remainingPos = await this.broker.getPosition(simbolo);
@@ -228,7 +228,19 @@ export class OrderRouter {
       if (typeof this.broker.getAccountState === 'function') {
         try {
           liveAccountState = await this.broker.getAccountState('USDT');
-        } catch {}
+        } catch (accErr: any) {
+          const brokerIsReal = typeof (this.broker as any).isReal === 'function' && (this.broker as any).isReal();
+          if (brokerIsReal) {
+            // Sin estado de cuenta verificado la compuerta de cohorte evaluaría con datos de la DB: se bloquea.
+            return {
+              exitoso: false,
+              mensajeRespuesta: `Despacho bloqueado: no se pudo verificar el estado de la cuenta real (${accErr?.message || accErr}).`,
+              timestamp: Date.now(),
+              error: 'ACCOUNT_STATE_UNAVAILABLE',
+              reintentosRealizados: 0
+            };
+          }
+        }
       }
       const cohortGate = await ExperimentCohortManager.evaluatePreTradeGate(
         undefined,

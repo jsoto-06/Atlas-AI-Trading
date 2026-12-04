@@ -79,6 +79,9 @@ export class PositionProtectionManager {
     if (protection.maxFavorableR === undefined) {
       protection.maxFavorableR = 0;
     }
+    if (protection.exchangeStopLoss === undefined && protection.slOrderId && protection.stopLoss > 0) {
+      protection.exchangeStopLoss = protection.stopLoss;
+    }
 
     this.protections.set(protection.symbol, protection);
     if (typeof protection.positionId === 'number') {
@@ -148,23 +151,9 @@ export class PositionProtectionManager {
           .limit(1);
 
         if (openPositions && openPositions.length > 0) {
-          const p = openPositions[0];
-          protection = {
-            positionId: p.id,
-            exchange: p.exchange,
-            symbol: p.symbol,
-            side: p.side as 'LONG' | 'SHORT',
-            entryPrice: parseFloat(p.entryPrice),
-            stopLoss: p.stopLoss ? parseFloat(p.stopLoss) : 0,
-            takeProfit: p.takeProfit ? parseFloat(p.takeProfit) : 0,
-            calculationMethod: (p.protectionMethod as ProtectionMethod) || 'ATR_DYNAMIC',
-            timestamp: p.openedAt.getTime(),
-            status: (p.protectionStatus as ProtectionStatus) || 'UNPROTECTED',
-            lastValidated: p.lastProtectionValidation ? p.lastProtectionValidation.getTime() : Date.now(),
-            slOrderId: p.slOrderId || undefined,
-            tpOrderId: p.tpOrderId || undefined
-          };
+          protection = this.protectionFromDbRow(openPositions[0]);
           this.protections.set(symbol, protection);
+          const p = openPositions[0];
           this.positionIdMap.set(p.id, symbol);
         }
       } catch (err: any) {
@@ -179,7 +168,9 @@ export class PositionProtectionManager {
     // Comprobación de integridad matemática básica
     // En fases BE_LOCKED / CHAND_LADDER el SL puede haberse desplazado a ganancia (>= entrada en LONG / <= entrada en SHORT)
     const isBreakEvenOrTrailing =
-      protection.ladderStage === 'BE_LOCKED' || protection.ladderStage === 'CHAND_LADDER';
+      protection.ladderStage === 'BE_LOCKED' ||
+      protection.ladderStage === 'CHAND_LADDER' ||
+      protection.inferredProfitLock === true;
     const validationErrors: string[] = [];
     if (protection.side === 'LONG') {
       if (!isBreakEvenOrTrailing && protection.stopLoss >= protection.entryPrice) {
@@ -203,6 +194,38 @@ export class PositionProtectionManager {
     if (validationErrors.length > 0) {
       newStatus = 'UNPROTECTED';
       protection.validationErrors = validationErrors;
+    } else if (
+      broker &&
+      typeof broker.getOpenOrders === 'function' &&
+      typeof broker.isReal === 'function' &&
+      broker.isReal()
+    ) {
+      // Verificación contra /openorders: los IDs guardados son order_id de Kraken (no cliOrdId), así que se
+      // comparan contra ambos campos. Las órdenes stop pendientes de disparo aparecen en la lista de abiertas.
+      try {
+        const openOrders: Array<{ orderId?: string; cliOrdId?: string }> = await broker.getOpenOrders(symbol);
+        const isOpen = (id?: string) =>
+          !!id && openOrders.some((o) => o.orderId === id || o.cliOrdId === id);
+
+        const slActive = isOpen(protection.slOrderId);
+        const tpActive = isOpen(protection.tpOrderId);
+        protection.slStatus = slActive ? 'ACTIVE' : (protection.slOrderId ? 'CANCELLED' : 'PENDING');
+        protection.tpStatus = tpActive ? 'ACTIVE' : (protection.tpOrderId ? 'CANCELLED' : 'PENDING');
+
+        if (slActive && tpActive) {
+          newStatus = 'PROTECTED';
+        } else if (slActive || tpActive) {
+          newStatus = 'PARTIALLY_PROTECTED';
+        } else {
+          newStatus = 'UNPROTECTED';
+        }
+        protection.validationErrors = newStatus === 'PROTECTED'
+          ? undefined
+          : [`Órdenes no encontradas en el exchange: ${[!slActive ? `SL(${protection.slOrderId || 'sin ID'})` : '', !tpActive ? `TP(${protection.tpOrderId || 'sin ID'})` : ''].filter(Boolean).join(', ')}`];
+      } catch (err) {
+        newStatus = 'UNKNOWN';
+        protection.validationErrors = [`Fallo de red/API al consultar estado en exchange: ${err}`];
+      }
     } else if (broker && typeof broker.getOrderByClientOid === 'function') {
       try {
         let slActive = false;
@@ -639,21 +662,7 @@ export class PositionProtectionManager {
 
       let count = 0;
       for (const p of openPositions) {
-        const protection: PositionProtection = {
-          positionId: p.id,
-          exchange: p.exchange,
-          symbol: p.symbol,
-          side: p.side as 'LONG' | 'SHORT',
-          entryPrice: parseFloat(p.entryPrice),
-          stopLoss: p.stopLoss ? parseFloat(p.stopLoss) : 0,
-          takeProfit: p.takeProfit ? parseFloat(p.takeProfit) : 0,
-          calculationMethod: (p.protectionMethod as ProtectionMethod) || 'ATR_DYNAMIC',
-          timestamp: p.openedAt.getTime(),
-          status: (p.protectionStatus as ProtectionStatus) || 'UNPROTECTED',
-          lastValidated: p.lastProtectionValidation ? p.lastProtectionValidation.getTime() : Date.now(),
-          slOrderId: p.slOrderId || undefined,
-          tpOrderId: p.tpOrderId || undefined
-        };
+        const protection = this.protectionFromDbRow(p);
         this.protections.set(p.symbol, protection);
         this.positionIdMap.set(p.id, p.symbol);
         count++;
@@ -663,6 +672,124 @@ export class PositionProtectionManager {
     } catch (err: any) {
       console.warn(`[PositionProtectionManager] Aviso al hidratar protecciones desde DB: ${err.message || err}`);
       return 0;
+    }
+  }
+
+  /**
+   * Reconstruye una protección desde una fila de `positions`.
+   * La etapa del ladder no se persiste: si el SL ya está en zona de ganancia (>= entrada en LONG,
+   * <= entrada en SHORT) sólo puede deberse a un movimiento a breakeven/trailing, así que se infiere
+   * un bloqueo de ganancia para no marcar como inválida una protección correcta tras un reinicio.
+   */
+  private protectionFromDbRow(p: any): PositionProtection {
+    const side = p.side as 'LONG' | 'SHORT';
+    const entryPrice = parseFloat(p.entryPrice);
+    const stopLoss = p.stopLoss ? parseFloat(p.stopLoss) : 0;
+    const slInProfit =
+      stopLoss > 0 && entryPrice > 0 && (side === 'LONG' ? stopLoss >= entryPrice : stopLoss <= entryPrice);
+
+    return {
+      positionId: p.id,
+      exchange: p.exchange,
+      symbol: p.symbol,
+      side,
+      entryPrice,
+      stopLoss,
+      takeProfit: p.takeProfit ? parseFloat(p.takeProfit) : 0,
+      calculationMethod: (p.protectionMethod as ProtectionMethod) || 'ATR_DYNAMIC',
+      timestamp: p.openedAt.getTime(),
+      status: (p.protectionStatus as ProtectionStatus) || 'UNPROTECTED',
+      lastValidated: p.lastProtectionValidation ? p.lastProtectionValidation.getTime() : Date.now(),
+      slOrderId: p.slOrderId || undefined,
+      tpOrderId: p.tpOrderId || undefined,
+      // No se toca ladderStage (cambiaría la lógica del ladder tras un reinicio); sólo se marca para la validación.
+      inferredProfitLock: slInProfit,
+      // Se desconoce a qué nivel está el stop en el exchange: se fuerza una sincronización en el próximo ajuste.
+      exchangeStopLoss: undefined
+    };
+  }
+
+  /**
+   * Lleva el Stop Loss actual (memoria/DB) a la orden real del exchange.
+   * Se invoca tras cada ajuste del ladder (breakeven, Chandelier) y cuando la orden de SL ha desaparecido.
+   * Coloca el nuevo stop antes de cancelar el anterior (sin ventana desprotegida).
+   */
+  public async syncStopLossToExchange(
+    symbol: string,
+    broker: any,
+    size: number,
+    options: { force?: boolean; minDeltaUsd?: number } = {}
+  ): Promise<{ synced: boolean; reason: string }> {
+    if (!broker || typeof broker.replaceStopLossOrder !== 'function') {
+      return { synced: false, reason: 'BROKER_WITHOUT_STOP_REPLACE' };
+    }
+    const absSize = Math.abs(size);
+    if (!(absSize > 0)) {
+      return { synced: false, reason: 'NO_SIZE' };
+    }
+
+    const releaseLock = await this.acquireLock(symbol);
+    try {
+      const protection = this.protections.get(symbol);
+      if (!protection || !(protection.stopLoss > 0)) {
+        return { synced: false, reason: 'NO_PROTECTION' };
+      }
+
+      const minDelta = options.minDeltaUsd ?? 1; // tick de PF_XBTUSD
+      const alreadySynced =
+        protection.exchangeStopLoss !== undefined &&
+        Math.abs(protection.exchangeStopLoss - protection.stopLoss) < minDelta;
+      if (alreadySynced && !options.force) {
+        return { synced: false, reason: 'ALREADY_SYNCED' };
+      }
+
+      const result = await broker.replaceStopLossOrder({
+        symbol,
+        side: protection.side,
+        size: absSize,
+        newStopLoss: protection.stopLoss,
+        oldSlOrderId: protection.slOrderId,
+        clientOidBase: `${protection.positionId}`.replace(/[^a-zA-Z0-9_]/g, '_')
+      });
+
+      if (!result?.success || !result.slOrderId) {
+        const msg = `No se pudo mover el Stop Loss en el exchange a $${protection.stopLoss}: ${result?.error || 'sin respuesta'}. ` +
+          `Se mantiene el stop anterior (${protection.exchangeStopLoss ?? 'desconocido'}) y el monitor de software como respaldo.`;
+        console.error(`[PositionProtectionManager] [SL SYNC FAILED] ${msg}`);
+        try {
+          await db.insert(auditLogs).values({
+            agentName: 'RiskManager',
+            level: 'ERROR',
+            message: `SL SYNC FAILED en ${symbol}: ${msg}`,
+            payload: { symbol, stopLoss: protection.stopLoss, exchangeStopLoss: protection.exchangeStopLoss ?? null, error: result?.error ?? null }
+          });
+        } catch {}
+        return { synced: false, reason: 'REPLACE_FAILED' };
+      }
+
+      protection.slOrderId = result.slOrderId;
+      protection.exchangeStopLoss = result.stopPrice ?? protection.stopLoss;
+      protection.slStatus = 'ACTIVE';
+      protection.lastValidated = Date.now();
+      console.log(
+        `[PositionProtectionManager] [SL SYNC] Stop Loss de ${symbol} movido en el exchange a $${protection.exchangeStopLoss} (orden ${result.slOrderId}).`
+      );
+
+      if (typeof protection.positionId === 'number' && protection.positionId > 0) {
+        try {
+          await db.update(positions).set({
+            slOrderId: result.slOrderId,
+            stopLoss: protection.stopLoss.toString(),
+            lastProtectionValidation: new Date(),
+            updatedAt: new Date()
+          }).where(eq(positions.id, protection.positionId));
+        } catch (err: any) {
+          console.warn(`[PositionProtectionManager] Aviso al persistir nuevo slOrderId en DB: ${err.message || err}`);
+        }
+      }
+      return { synced: true, reason: 'REPLACED' };
+    } finally {
+      releaseLock();
     }
   }
 

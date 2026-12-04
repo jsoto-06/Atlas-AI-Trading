@@ -80,17 +80,31 @@ export function formatKrakenContracts(symbol: string, usdAmount: number, price: 
  * la API REST v3 REAL de Kraken Futures (/sendorder):
  * - En contratos lineales Flexibles PF_XBTUSD, contractValueTradePrecision = 4 (mínimo 0.0001 BTC).
  * - En contratos inversos PI_*, 1 contrato = 1 USD entero.
+ *
+ * `isBaseSize` debe indicarse explícitamente: antes, cualquier importe < 1 en PF_XBTUSD se trataba como BTC,
+ * así que un nocional de $0.98 USD se habría enviado como 0.98 BTC.
+ *
+ * Redondeo:
+ * - 'nearest' (salidas, protecciones): al paso más cercano y nunca por debajo del mínimo, para cubrir la posición
+ *   (son reduce-only y no pueden aumentar la exposición).
+ * - 'floor' (entradas): hacia abajo, para no superar el riesgo aprobado; si queda por debajo del mínimo del
+ *   contrato devuelve 0 y la entrada debe rechazarse en lugar de inflarse hasta el mínimo.
  */
 export function formatKrakenRealOrderSize(
   symbol: string,
   usdOrBaseAmount: number,
   price: number,
-  isBaseSize: boolean = false
+  isBaseSize: boolean = false,
+  rounding: 'nearest' | 'floor' = 'nearest'
 ): number {
   const krakenSym = mapKrakenSymbol(symbol);
 
   if (symbol.toUpperCase().startsWith('PI_') || krakenSym.startsWith('PI_')) {
-    return Math.max(1, Math.round(Math.max(0, usdOrBaseAmount)));
+    const amount = Math.max(0, usdOrBaseAmount);
+    if (rounding === 'floor') {
+      return Math.floor(amount) >= 1 ? Math.floor(amount) : 0;
+    }
+    return Math.max(1, Math.round(amount));
   }
 
   let precision = 4;
@@ -103,12 +117,18 @@ export function formatKrakenRealOrderSize(
     minSize = 0.01;
   }
 
-  const alreadyBase = isBaseSize || (krakenSym === 'PF_XBTUSD' && usdOrBaseAmount > 0 && usdOrBaseAmount < 1);
-  const rawBase = alreadyBase
-    ? Math.abs(usdOrBaseAmount)
-    : price > 0
-      ? Math.abs(usdOrBaseAmount) / price
-      : minSize;
+  if (!isBaseSize && !(price > 0)) {
+    // Sin precio no se puede convertir USD -> base: nunca inventar un tamaño.
+    return rounding === 'floor' ? 0 : minSize;
+  }
+  const rawBase = isBaseSize ? Math.abs(usdOrBaseAmount) : Math.abs(usdOrBaseAmount) / price;
+
+  if (rounding === 'floor') {
+    const factor = Math.pow(10, precision);
+    // Pequeño epsilon para no perder un paso por error de coma flotante (p. ej. 0.0003 -> 0.00029999).
+    const floored = Math.floor(rawBase * factor + 1e-9) / factor;
+    return floored >= minSize ? Number(floored.toFixed(precision)) : 0;
+  }
 
   return Math.max(minSize, Number(rawBase.toFixed(precision)));
 }

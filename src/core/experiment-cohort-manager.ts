@@ -478,6 +478,13 @@ export class ExperimentCohortManager {
       nominalUsd: number;
       feeUsd: number;
       tradeId?: number | null;
+      /** Salida parcial: actualiza equity/PnL/drawdown pero no cuenta como trade cerrado. */
+      isPartial?: boolean;
+      /**
+       * PnL neto acumulado de toda la posición (parciales + cierre final). Si se indica, decide si el trade
+       * fue ganador o perdedor en lugar del PnL de la última salida.
+       */
+      positionNetPnlUsd?: number;
     }
   ): Promise<{ pausedTriggered: boolean; pauseReason: string | null; closedTradesCount: number } | null> {
     if (!tx || typeof tx.select !== 'function') return null;
@@ -497,12 +504,18 @@ export class ExperimentCohortManager {
     const dayStartEquity = sameDay ? cohort.dayStartEquityUsd : cohort.currentEquityUsd;
     const prevDailyPnl = sameDay ? cohort.dailyRealizedPnlUsd : 0;
 
-    const newClosed = cohort.closedTradesCount + 1;
-    const isWin = params.netPnlUsd > 0;
-    const isLoss = params.netPnlUsd < 0;
+    const isPartial = params.isPartial === true;
+    const outcomePnl = Number.isFinite(params.positionNetPnlUsd as number)
+      ? (params.positionNetPnlUsd as number)
+      : params.netPnlUsd;
+    const newClosed = cohort.closedTradesCount + (isPartial ? 0 : 1);
+    const isWin = !isPartial && outcomePnl > 0;
+    const isLoss = !isPartial && outcomePnl < 0;
     const newWins = cohort.winningTradesCount + (isWin ? 1 : 0);
     const newLosses = cohort.losingTradesCount + (isLoss ? 1 : 0);
-    const newConsecutiveLosses = isWin ? 0 : isLoss ? cohort.consecutiveLosses + 1 : cohort.consecutiveLosses;
+    const newConsecutiveLosses = isPartial
+      ? cohort.consecutiveLosses
+      : isWin ? 0 : isLoss ? cohort.consecutiveLosses + 1 : cohort.consecutiveLosses;
 
     const newRealizedPnl = Number((cohort.realizedPnlUsd + params.netPnlUsd).toFixed(4));
     const newDailyPnl = Number((prevDailyPnl + params.netPnlUsd).toFixed(4));
@@ -519,7 +532,7 @@ export class ExperimentCohortManager {
     let pausedAt: Date | null = cohort.pausedAt ? new Date(cohort.pausedAt) : null;
     let pausedTriggered = false;
 
-    if (inBootstrap && newConsecutiveLosses >= cohort.bootstrapMaxConsecutiveLosses) {
+    if (!isPartial && inBootstrap && newConsecutiveLosses >= cohort.bootstrapMaxConsecutiveLosses) {
       nextStatus = 'PAUSED';
       pauseReason = `BOOTSTRAP_CONSECUTIVE_LOSSES (${newConsecutiveLosses}/${cohort.bootstrapMaxConsecutiveLosses})`;
       pausedAt = new Date();
@@ -539,7 +552,7 @@ export class ExperimentCohortManager {
       pauseReason = `COHORT_MAX_DRAWDOWN_EXCEEDED (${(athDdPct * 100).toFixed(2)}%)`;
       pausedAt = new Date();
       pausedTriggered = true;
-    } else if (newClosed >= cohort.kellyMinTrades && !cohort.kellyTransitionApproved) {
+    } else if (!isPartial && newClosed >= cohort.kellyMinTrades && !cohort.kellyTransitionApproved) {
       nextStatus = 'PAUSED';
       nextRiskMode = 'KELLY_REVIEW_REQUIRED';
       pauseReason = 'KELLY_EVALUATION_READY_20_TRADES';
@@ -596,6 +609,42 @@ export class ExperimentCohortManager {
    * Generates a verifiable net payoff audit comparing theoretical R:R (2.25) vs observed net payoff,
    * commissions, slippage telemetry, and funding before Quarter-Kelly can be manually approved.
    */
+  /**
+   * Agrupa filas cerradas de `trades` por posición. Cada salida parcial genera una fila propia, pero
+   * estadísticamente una posición es un único trade: su resultado es la suma de todas sus salidas.
+   * Las filas sin positionId (históricas) se tratan como trades independientes.
+   */
+  public static aggregateClosedTradesByPosition(
+    rows: Array<{
+      id?: number | null;
+      positionId?: number | null;
+      grossPnl?: string | null;
+      fee?: string | null;
+      funding?: string | null;
+      netPnl?: string | null;
+      pnl?: string | null;
+      nominal?: string | null;
+    }>
+  ): Array<{ key: string; gross: number; fee: number; funding: number; net: number; nominal: number; exits: number }> {
+    const num = (v?: string | null) => {
+      const n = v !== null && v !== undefined ? parseFloat(v) : 0;
+      return Number.isFinite(n) ? n : 0;
+    };
+    const byKey = new Map<string, { key: string; gross: number; fee: number; funding: number; net: number; nominal: number; exits: number }>();
+    rows.forEach((t, idx) => {
+      const key = t.positionId !== null && t.positionId !== undefined ? `pos_${t.positionId}` : `trade_${t.id ?? `idx${idx}`}`;
+      const agg = byKey.get(key) || { key, gross: 0, fee: 0, funding: 0, net: 0, nominal: 0, exits: 0 };
+      agg.gross += num(t.grossPnl);
+      agg.fee += num(t.fee);
+      agg.funding += num(t.funding);
+      agg.net += t.netPnl !== null && t.netPnl !== undefined ? num(t.netPnl) : num(t.pnl);
+      agg.nominal += num(t.nominal);
+      agg.exits += 1;
+      byKey.set(key, agg);
+    });
+    return Array.from(byKey.values());
+  }
+
   public static async generateKellyAuditReport(
     cohortId: string = this.getActiveCohortId(),
     theoreticalRR: number = 2.25
@@ -615,16 +664,15 @@ export class ExperimentCohortManager {
     let totalFunding = 0;
     let totalNominal = 0;
 
-    for (const t of cohortTrades) {
-      const gross = t.grossPnl ? parseFloat(t.grossPnl) : 0;
-      const fee = t.fee ? parseFloat(t.fee) : 0;
-      const funding = t.funding ? parseFloat(t.funding) : 0;
-      const net = t.netPnl ? parseFloat(t.netPnl) : (t.pnl ? parseFloat(t.pnl) : 0);
-      const nominal = t.nominal ? parseFloat(t.nominal) : 0;
+    // Una posición = un trade: las salidas parciales (PARTIAL_CLOSE) se suman a su posición.
+    const positionResults = this.aggregateClosedTradesByPosition(cohortTrades);
 
-      totalFees += Number.isFinite(fee) ? fee : 0;
-      totalFunding += Number.isFinite(funding) ? funding : 0;
-      totalNominal += Number.isFinite(nominal) ? nominal : 0;
+    for (const p of positionResults) {
+      const { gross, fee, funding, net, nominal } = p;
+
+      totalFees += fee;
+      totalFunding += funding;
+      totalNominal += nominal;
 
       if (gross > 0) grossProfit += gross;
       else if (gross < 0) grossLoss += Math.abs(gross);
@@ -638,7 +686,7 @@ export class ExperimentCohortManager {
       }
     }
 
-    const totalTrades = cohortTrades.length;
+    const totalTrades = positionResults.length;
     const winRate = totalTrades > 0 ? wins / totalTrades : 0;
     const netProfitUsd = Number((netProfitSum - netLossSum).toFixed(4));
     const avgGrossWinUsd = wins > 0 ? Number((grossProfit / wins).toFixed(4)) : 0;

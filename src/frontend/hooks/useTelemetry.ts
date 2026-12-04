@@ -56,13 +56,22 @@ export function useTelemetry(pollingIntervalMs = 5000): UseTelemetryResult {
 
     const startTime = performance.now();
     try {
+      // La telemetría exige token (el mismo que se introduce en la configuración del panel).
+      let token: string | null = null;
+      try {
+        token = localStorage.getItem('atlas_admin_token') || sessionStorage.getItem('ADMIN_API_TOKEN');
+      } catch {
+        token = null;
+      }
+      const init: RequestInit = token ? { headers: { Authorization: `Bearer ${token}` } } : {};
+
       // Intentar obtener todos los datos en paralelo para reducir latencia agregada
       const [healthRes, stateRes, performanceRes, regimeRes, historyRes] = await Promise.all([
         fetch('/health').then(r => (r.ok ? r.json() : null)),
-        fetch('/api/v1/telemetry/state').then(r => (r.ok ? r.json() : null)),
-        fetch('/api/v1/telemetry/performance').then(r => (r.ok ? r.json() : null)),
-        fetch('/api/v1/telemetry/regime').then(r => (r.ok ? r.json() : null)),
-        fetch('/api/v1/telemetry/history?limit=10').then(r => (r.ok ? r.json() : null))
+        fetch('/api/v1/telemetry/state', init).then(r => (r.ok ? r.json() : null)),
+        fetch('/api/v1/telemetry/performance', init).then(r => (r.ok ? r.json() : null)),
+        fetch('/api/v1/telemetry/regime', init).then(r => (r.ok ? r.json() : null)),
+        fetch('/api/v1/telemetry/history?limit=10', init).then(r => (r.ok ? r.json() : null))
       ]);
 
       const endTime = performance.now();

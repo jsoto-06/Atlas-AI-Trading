@@ -39,7 +39,7 @@ export abstract class BaseBroker implements IExchangeBroker {
     return state.totalEquity;
   }
   public abstract getPosition(symbol: string): Promise<PositionInfo | null>;
-  public abstract closePosition(symbol: string): Promise<ExecutionResult>;
+  public abstract closePosition(symbol: string, closeReason?: string): Promise<ExecutionResult>;
   public abstract getOrderByClientOid(symbol: string, clientOid: string): Promise<OrderQueryInfo | null>;
   public abstract setLeverage(symbol: string, leverage: number, holdSide?: 'long' | 'short'): Promise<boolean>;
   public abstract getMarketPrice(symbol: string): Promise<number>;
