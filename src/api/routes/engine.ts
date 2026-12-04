@@ -187,7 +187,10 @@ export const engineRoutes: FastifyPluginAsync = async (fastify: FastifyInstance)
         end_time: endTime,
         initial_balance: initialBalance,
         fee_rate: feeRate,
-        slippage_simulation_factor: slippage
+        slippage_simulation_factor: slippage,
+        ...(Number.isFinite(parseFloat(body.makerFeeRate)) && Number.isFinite(parseFloat(body.takerFeeRate))
+          ? { maker_fee_rate: parseFloat(body.makerFeeRate), taker_fee_rate: parseFloat(body.takerFeeRate) }
+          : {}),
       });
 
       return reply.status(200).send({
