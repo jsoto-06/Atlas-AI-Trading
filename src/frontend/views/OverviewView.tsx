@@ -1,7 +1,7 @@
 import React from 'react';
 import { AtlasData } from '../hooks/useAtlasData.ts';
 import { AgentAssessmentView } from '../types/atlas.ts';
-import { activeCohort, positionStats, riskDecision, tradingBlockers } from '../status.ts';
+import { activeCohort, hasEngineData, positionStats, riskDecision, tradingBlockers } from '../status.ts';
 import {
   AGENT_LABEL,
   CLOSE_REASON_LABEL,
@@ -43,6 +43,8 @@ export const OverviewView: React.FC<Props> = ({ data, token, isReal, exchangeNam
 
   const critical = blockers.filter((b) => b.severity === 'critical');
   const canOpen = blockers.length === 0;
+  const hasData = hasEngineData(data);
+  const noDataHint = data.unauthorized ? 'Sin datos (falta token)' : 'Sin datos';
   const decision = supervisor?.data?.final_decision as string | undefined;
 
   return (
@@ -60,7 +62,7 @@ export const OverviewView: React.FC<Props> = ({ data, token, isReal, exchangeNam
             <Stat
               label={`Saldo disponible (${exchangeName})`}
               value={usd(equityExchange)}
-              hint={cohort ? `Equity de la cohorte: ${usd(cohort.currentEquityUsd)}` : 'Sin cohorte'}
+              hint={cohort ? `Equity de la cohorte: ${usd(cohort.currentEquityUsd)}` : data.balances ? 'Sin cohorte' : noDataHint}
             />
           </CardBody>
         </Card>
@@ -82,9 +84,9 @@ export const OverviewView: React.FC<Props> = ({ data, token, isReal, exchangeNam
           <CardBody>
             <Stat
               label="Posición"
-              value={position ? `${position.side === 'LONG' ? 'Larga' : 'Corta'} ${position.quantity} ${position.symbol.split('/')[0]}` : 'Sin posición'}
+              value={position ? `${position.side === 'LONG' ? 'Larga' : 'Corta'} ${position.quantity} ${position.symbol.split('/')[0]}` : data.balances ? 'Sin posición' : '—'}
               tone={position ? (position.side === 'LONG' ? 'positive' : 'negative') : undefined}
-              hint={position ? `PnL no realizado ${signedUsd(position.unrealizedPnl)}` : 'Plano'}
+              hint={position ? `PnL no realizado ${signedUsd(position.unrealizedPnl)}` : data.balances ? 'Plano' : noDataHint}
             />
           </CardBody>
         </Card>
@@ -92,9 +94,9 @@ export const OverviewView: React.FC<Props> = ({ data, token, isReal, exchangeNam
           <CardBody>
             <Stat
               label="¿Puede abrir operaciones?"
-              value={canOpen ? 'Sí' : 'No'}
-              tone={canOpen ? 'positive' : critical.length ? 'negative' : 'warning'}
-              hint={canOpen ? 'Abrirá cuando haya señal y pase el riesgo' : `${blockers.length} motivo${blockers.length > 1 ? 's' : ''}`}
+              value={!hasData ? '—' : canOpen ? 'Sí' : 'No'}
+              tone={!hasData ? undefined : canOpen ? 'positive' : critical.length ? 'negative' : 'warning'}
+              hint={!hasData ? noDataHint : canOpen ? 'Abrirá cuando haya señal y pase el riesgo' : `${blockers.length} motivo${blockers.length > 1 ? 's' : ''}`}
             />
           </CardBody>
         </Card>
@@ -146,7 +148,9 @@ export const OverviewView: React.FC<Props> = ({ data, token, isReal, exchangeNam
                     <span className="text-xs text-subtle">umbral ±25</span>
                   </div>
                 ) : (
-                  <p className="mt-2 text-sm text-muted">Sin evaluación reciente (el motor no ha completado un ciclo).</p>
+                  <p className="mt-2 text-sm text-muted">
+                    {hasData ? 'Sin evaluación reciente (el motor no ha completado un ciclo).' : noDataHint}
+                  </p>
                 )}
               </div>
               <div className="rounded-md border border-line p-3">

@@ -136,3 +136,45 @@ describe('Panel: las vistas renderizan sin errores y sin datos inventados', () =
     expect(html).toContain('Sin datos de los agentes');
   });
 });
+
+describe('Panel sin token: no inventa estado del motor', () => {
+  // Así queda el estado cuando todos los endpoints protegidos responden 401.
+  const noToken = () =>
+    fixture({ engine: null, balances: null, cohorts: [], activeCohortId: null, slot: null, trades: [], orders: [], unauthorized: true });
+
+  it('el estado operativo dice que falta el token, no "Motor parado"', () => {
+    const items = tradingBlockers(noToken());
+    expect(items).toHaveLength(1);
+    expect(items[0].title).toBe('Sin datos: falta el token de acceso');
+    expect(items.map((i) => i.title)).not.toContain('Motor parado');
+  });
+
+  it('con el servidor caído (sin 401) indica que no hay datos del motor', () => {
+    const items = tradingBlockers(fixture({ engine: null, balances: null, unauthorized: false, error: 'Servidor no disponible (Error de red)' }));
+    expect(items[0].title).toBe('Sin datos del motor');
+    expect(items[0].detail).toMatch(/Servidor no disponible/);
+  });
+
+  it('Resumen y Operaciones muestran "Sin datos", no "Motor parado", "No" ni "Sin posición"', () => {
+    const overview = renderToString(
+      <OverviewView data={noToken()} token="" isReal exchangeName="Kraken Futures" onChanged={noop} onNavigate={noop} />
+    );
+    expect(overview).toContain('Sin datos (falta token)');
+    expect(overview).toContain('Sin datos: falta el token de acceso');
+    expect(overview).not.toContain('Motor parado');
+    expect(overview).not.toContain('Sin posición');
+    expect(overview).not.toContain('Sin bloqueos');
+
+    const ops = renderToString(<OperationsView data={noToken()} token="" isReal exchangeName="Kraken Futures" onChanged={noop} />);
+    expect(ops).toContain('Sin datos: falta el token de acceso.');
+    expect(ops).not.toContain('Sin posición abierta');
+  });
+
+  it('con datos reales sigue mostrando "Sin posición" y los bloqueos reales', () => {
+    const overview = renderToString(
+      <OverviewView data={fixture()} token="t" isReal exchangeName="Kraken Futures" onChanged={noop} onNavigate={noop} />
+    );
+    expect(overview).toContain('Sin posición');
+    expect(overview).toContain('Motor parado');
+  });
+});

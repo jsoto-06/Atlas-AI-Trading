@@ -21,6 +21,10 @@ export function activeCohort(data: AtlasData): CohortInfo | null {
  */
 export function tradingBlockers(data: AtlasData): StatusItem[] {
   const items: StatusItem[] = [];
+  if (!hasEngineData(data)) {
+    // Sin datos no se puede afirmar nada (ni "motor parado" ni "sin bloqueos").
+    return [noDataItem(data)];
+  }
   const engine = data.engine;
   const cohort = activeCohort(data);
   const position = data.balances?.position;
@@ -57,6 +61,26 @@ export function tradingBlockers(data: AtlasData): StatusItem[] {
     });
   }
   return items;
+}
+
+/** ¿Tenemos el estado real del motor? Sin token (401) o con el servidor caído, no. */
+export function hasEngineData(data: AtlasData): boolean {
+  return !!data.engine && typeof data.engine.running === 'boolean';
+}
+
+export function noDataItem(data: AtlasData): StatusItem {
+  if (data.unauthorized) {
+    return {
+      severity: 'info',
+      title: 'Sin datos: falta el token de acceso',
+      detail: 'El estado del motor está protegido. Introduce el token en Ajustes para verlo en este navegador.',
+    };
+  }
+  return {
+    severity: 'warning',
+    title: 'Sin datos del motor',
+    detail: data.error || 'Todavía no se ha podido leer el estado del motor.',
+  };
 }
 
 /** Última decisión del gestor de riesgo (lo que habría impedido una entrada en el último ciclo). */

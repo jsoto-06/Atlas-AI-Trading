@@ -61,7 +61,13 @@ export const OperationsView: React.FC<Props> = ({ data, token, isReal, exchangeN
       ) : (
         <Card>
           <CardBody className="flex items-center justify-between">
-            <span className="text-sm text-muted">Sin posición abierta en {exchangeName}.</span>
+            <span className="text-sm text-muted">
+              {data.balances
+                ? `Sin posición abierta en ${exchangeName}.`
+                : data.unauthorized
+                  ? 'Sin datos: falta el token de acceso.'
+                  : 'Sin datos de posición.'}
+            </span>
           </CardBody>
         </Card>
       )}
