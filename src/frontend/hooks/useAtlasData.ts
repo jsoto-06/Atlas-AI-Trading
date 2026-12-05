@@ -92,19 +92,22 @@ export function useAtlasData(token: string, intervalMs = 5000) {
       const state = await apiRequest<any>('/api/v1/telemetry/state', token);
 
       const results = [engine, balances, cohorts, trades, orders, state];
+      // Una respuesta de error (p. ej. 401 sin token) trae un cuerpo {error, message}: no es un dato
+      // del motor. Antes se usaba tal cual y el panel mostraba "Motor parado" o "Sin posición".
+      const ok = <T,>(r: { ok: boolean; data: T | null }): T | null => (r.ok ? r.data : null);
       const unauthorized = results.some((r) => r.status === 401);
       const failed = results.find((r) => !r.ok && r.status !== 401);
       const healthError = !health.ok ? `Servidor no disponible (${health.error})` : null;
 
       setData({
         health: health.data,
-        engine: engine.data,
-        balances: balances.data,
-        cohorts: cohorts.data?.cohorts ?? [],
-        activeCohortId: cohorts.data?.activeCohortId ?? engine.data?.activeCohortId ?? null,
-        slot: parseSlot(state.data, engine.data?.symbol, engine.data?.timeframe),
-        trades: Array.isArray(trades.data) ? trades.data : [],
-        orders: Array.isArray(orders.data) ? orders.data : [],
+        engine: ok(engine),
+        balances: ok(balances),
+        cohorts: ok(cohorts)?.cohorts ?? [],
+        activeCohortId: ok(cohorts)?.activeCohortId ?? ok(engine)?.activeCohortId ?? null,
+        slot: parseSlot(ok(state), ok(engine)?.symbol, ok(engine)?.timeframe),
+        trades: Array.isArray(ok(trades)) ? (ok(trades) as TradeRow[]) : [],
+        orders: Array.isArray(ok(orders)) ? (ok(orders) as OrderRow[]) : [],
         unauthorized,
         error: healthError || (failed ? failed.error : null),
         lastUpdated: Date.now(),
