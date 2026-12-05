@@ -247,6 +247,10 @@ export const positions = pgTable('positions', {
   // Estado del ladder P0–P3 (sobrevive a reinicios): etapa y SL inicial para calcular R correctamente.
   ladderStage: text('ladder_stage'),
   initialStopLoss: numeric('initial_stop_loss', { precision: 20, scale: 8 }),
+  // Seguimiento del trailing (sobrevive a reinicios): extremos de precio y máximo R favorable desde la entrada.
+  highestPriceSinceEntry: numeric('highest_price_since_entry', { precision: 20, scale: 8 }),
+  lowestPriceSinceEntry: numeric('lowest_price_since_entry', { precision: 20, scale: 8 }),
+  maxFavorableR: numeric('max_favorable_r', { precision: 12, scale: 6 }),
   openedAt: timestamp('opened_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
   closedAt: timestamp('closed_at'),

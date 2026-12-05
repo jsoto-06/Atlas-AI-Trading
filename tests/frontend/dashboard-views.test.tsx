@@ -98,7 +98,7 @@ describe('Panel: las vistas renderizan sin errores y sin datos inventados', () =
     expect(html).toContain('Cohorte en pausa');
     expect(html).toContain('Motor parado');
     expect(html).toContain('Arrancar motor');
-    expect(html).toContain('Time-stop 90 min');
+    expect(html).toContain('Time-stop (sin avance)');
     expect(html).not.toMatch(/ORDEN ENVIADA|Quarter-Kelly \(2\.0%\)|Filtro OK/);
   });
 

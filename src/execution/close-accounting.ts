@@ -106,6 +106,7 @@ export function inferExitReason(
   if (cli.startsWith('sl_') || (protectiveIds.slOrderId && oid === protectiveIds.slOrderId)) return 'STOP_LOSS';
   if (cli.startsWith('tp_') || (protectiveIds.tpOrderId && oid === protectiveIds.tpOrderId)) return 'TAKE_PROFIT';
   if (cli.startsWith('timestop_')) return 'TIME_STOP_90M';
+  if (cli.startsWith('maxhold_')) return 'MAX_HOLD_12H';
   if (cli.startsWith('ladder_')) return 'PARTIAL_CLOSE';
   const m = cli.match(/^close_([a-z0-9_]+?)_\d+$/i);
   if (m) return m[1].toUpperCase();

@@ -47,6 +47,8 @@ export interface PositionProtection {
   highestPriceSinceEntry?: number;
   lowestPriceSinceEntry?: number;
   maxFavorableR?: number;
+  /** Últimos valores de seguimiento guardados en PostgreSQL (para escribir solo cuando cambian). */
+  persistedTracking?: { highest: number; lowest: number; maxR: number };
   /** Último nivel de Stop Loss confirmado en el exchange (puede diferir de stopLoss hasta sincronizar). */
   exchangeStopLoss?: number;
   /** SL recuperado de DB ya situado en zona de ganancia (breakeven/trailing previo al reinicio). */

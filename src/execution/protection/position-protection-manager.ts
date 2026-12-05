@@ -43,6 +43,18 @@ export class PositionProtectionManager {
     return Number.isFinite(n) && n > 0 ? n : 0;
   }
 
+  /**
+   * Tope duro de duración desde MAX_HOLD_MINUTES: al cumplirse se cierra la posición siempre, vaya como vaya.
+   * Por defecto (sin definir, vacío, 0 o negativo) está DESACTIVADO: desplegar este código no cambia el
+   * comportamiento hasta que se configure (p. ej. 720 para un tope real de 12 h).
+   */
+  public static maxHoldMinutes(): number {
+    const raw = process.env.MAX_HOLD_MINUTES;
+    if (raw === undefined || raw.trim() === '') return 0;
+    const n = Number(raw);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  }
+
   public static getInstance(): PositionProtectionManager {
     if (!PositionProtectionManager.instance) {
       PositionProtectionManager.instance = new PositionProtectionManager();
@@ -411,6 +423,38 @@ export class PositionProtectionManager {
   }
 
   /**
+   * Guarda en PostgreSQL los extremos de precio y el máximo R favorable de la posición, solo si cambiaron
+   * desde la última escritura. Así un reinicio no reinicia el trailing ni el criterio del time-stop.
+   */
+  public async persistTracking(symbol: string): Promise<boolean> {
+    const p = this.protections.get(symbol);
+    if (!p || typeof p.positionId !== 'number' || p.positionId <= 0) return false;
+    const cur = {
+      highest: Number((p.highestPriceSinceEntry ?? p.entryPrice).toFixed(8)),
+      lowest: Number((p.lowestPriceSinceEntry ?? p.entryPrice).toFixed(8)),
+      maxR: Number((p.maxFavorableR ?? 0).toFixed(6)),
+    };
+    const prev = p.persistedTracking;
+    if (prev && prev.highest === cur.highest && prev.lowest === cur.lowest && prev.maxR === cur.maxR) return false;
+    try {
+      await db
+        .update(positions)
+        .set({
+          highestPriceSinceEntry: cur.highest.toString(),
+          lowestPriceSinceEntry: cur.lowest.toString(),
+          maxFavorableR: cur.maxR.toString(),
+          updatedAt: new Date(),
+        } as any)
+        .where(eq(positions.id, p.positionId));
+      p.persistedTracking = cur;
+      return true;
+    } catch (err: any) {
+      console.warn(`[PositionProtectionManager] Aviso al guardar el seguimiento del trailing: ${err.message || err}`);
+      return false;
+    }
+  }
+
+  /**
    * Evalúa el Ladder P0–P3 + T (Prioridad P3) sobre una posición activa:
    * - P0 (+1R): cierre parcial 40% (maker) + transición a P1 (SL a breakeven + 0.12% fees).
    * - P2 (+2R): cierre parcial 40% adicional + transición a Chandelier trailing (1.5×ATR).
@@ -424,7 +468,7 @@ export class PositionProtectionManager {
     currentAtr?: number,
     currentContracts?: number
   ): {
-    action: 'NONE' | 'PARTIAL_1R' | 'PARTIAL_2R' | 'CHANDELIER_TRAIL' | 'TIME_STOP_90M';
+    action: 'NONE' | 'PARTIAL_1R' | 'PARTIAL_2R' | 'CHANDELIER_TRAIL' | 'TIME_STOP_90M' | 'MAX_HOLD';
     partialContracts?: number;
     newStopLoss?: number;
     stage?: LadderStage;
@@ -459,6 +503,16 @@ export class PositionProtectionManager {
     protection.highestPriceSinceEntry = Math.max(protection.highestPriceSinceEntry ?? protection.entryPrice, currentPrice);
     protection.lowestPriceSinceEntry = Math.min(protection.lowestPriceSinceEntry ?? protection.entryPrice, currentPrice);
     protection.maxFavorableR = Math.max(protection.maxFavorableR ?? 0, currentR);
+
+    // Tope duro de duración (MAX_HOLD_MINUTES): prioridad sobre el resto del ladder.
+    const maxHoldMs = PositionProtectionManager.maxHoldMinutes() * 60 * 1000;
+    if (maxHoldMs > 0 && nowMs - protection.timestamp >= maxHoldMs) {
+      return {
+        action: 'MAX_HOLD',
+        currentR: Number(currentR.toFixed(2)),
+        reason: `Tope de duración ${Math.round(maxHoldMs / 60000)}m alcanzado (${Math.floor((nowMs - protection.timestamp) / 60000)} min, R actual ${currentR.toFixed(2)}).`,
+      };
+    }
 
     const atr = currentAtr && currentAtr > 0 ? currentAtr : (protection.atrValue && protection.atrValue > 0 ? protection.atrValue : rDistance / 2);
     const activeContracts = currentContracts ?? protection.initialContracts ?? 0;
@@ -706,6 +760,14 @@ export class PositionProtectionManager {
     const VALID_STAGES: LadderStage[] = ['INITIAL', 'PARTIAL_1_DONE', 'BE_LOCKED', 'PARTIAL_2_DONE', 'CHAND_LADDER'];
     const ladderStage = VALID_STAGES.includes(p.ladderStage) ? (p.ladderStage as LadderStage) : undefined;
     const initialStopLoss = p.initialStopLoss ? parseFloat(p.initialStopLoss) : undefined;
+    const num = (v: any) => {
+      const n = v === null || v === undefined ? NaN : parseFloat(v);
+      return Number.isFinite(n) && n > 0 ? n : undefined;
+    };
+    const highest = num(p.highestPriceSinceEntry);
+    const lowest = num(p.lowestPriceSinceEntry);
+    const maxRRaw = p.maxFavorableR === null || p.maxFavorableR === undefined ? NaN : parseFloat(p.maxFavorableR);
+    const maxR = Number.isFinite(maxRRaw) ? maxRRaw : undefined;
 
     return {
       positionId: p.id,
@@ -725,6 +787,11 @@ export class PositionProtectionManager {
       initialStopLoss: initialStopLoss && initialStopLoss > 0 ? initialStopLoss : undefined,
       // Sólo para filas sin etapa guardada: evita marcar como inválido un SL ya movido a breakeven.
       inferredProfitLock: ladderStage ? undefined : slInProfit,
+      // Seguimiento del trailing guardado: si no existe (filas antiguas), registerProtection usa la entrada.
+      highestPriceSinceEntry: highest,
+      lowestPriceSinceEntry: lowest,
+      maxFavorableR: maxR,
+      persistedTracking: highest !== undefined && lowest !== undefined && maxR !== undefined ? { highest, lowest, maxR } : undefined,
       // Se desconoce a qué nivel está el stop en el exchange: se fuerza una sincronización en el próximo ajuste.
       exchangeStopLoss: undefined
     };

@@ -471,9 +471,14 @@ export class EngineScheduler {
             currentPos.size
           );
 
+          // Guardar extremos y máximo R favorable para que un reinicio no reinicie el trailing.
+          await protectionManager.persistTracking(this.symbol);
+
           let positionClosedByLadder = false;
-          if (ladder.action === 'TIME_STOP_90M') {
-            console.warn(`[EngineScheduler] [P3 TIME-STOP 90M] ${ladder.reason}. Intentando cierre Maker Post-Only...`);
+          if (ladder.action === 'TIME_STOP_90M' || ladder.action === 'MAX_HOLD') {
+            const timeCloseReason = ladder.action === 'MAX_HOLD' ? 'MAX_HOLD_12H' : 'TIME_STOP_90M';
+            const timeCloseTag = ladder.action === 'MAX_HOLD' ? 'MAX HOLD' : 'P3 TIME-STOP 90M';
+            console.warn(`[EngineScheduler] [${timeCloseTag}] ${ladder.reason}. Intentando cierre Maker Post-Only...`);
             const closeSide = currentPos.holdSide?.toLowerCase() === 'short' ? 'BUY' : 'SELL';
             const absSize = Math.abs(currentPos.size);
             const isBaseUnits = absSize > 0 && absSize < 1;
@@ -488,25 +493,25 @@ export class EngineScheduler {
               executionMode: 'MAKER',
               tamano: absSize,
               tamanoEnBase: isBaseUnits,
-              closeReason: 'TIME_STOP_90M',
-              clientOid: `timestop_${cycleId}`,
+              closeReason: timeCloseReason,
+              clientOid: `${ladder.action === 'MAX_HOLD' ? 'maxhold' : 'timestop'}_${cycleId}`,
               timestamp: Date.now(),
             });
             if (!makerCloseRes.exitoso) {
-              console.warn(`[EngineScheduler] [P3 TIME-STOP 90M] Cierre Maker no ejecutado (${makerCloseRes.error || 'TIMEOUT'}). Cerrando a mercado...`);
-              await this.broker.closePosition(this.symbol, 'TIME_STOP_90M');
+              console.warn(`[EngineScheduler] [${timeCloseTag}] Cierre Maker no ejecutado (${makerCloseRes.error || 'TIMEOUT'}). Cerrando a mercado...`);
+              await this.broker.closePosition(this.symbol, timeCloseReason);
             } else {
               // En modo real, una orden reduce-only no se registra en DB al ejecutarse: registrar aquí el cierre.
               const brokerAny: any = this.broker;
               if (typeof brokerAny.persistRealClose === 'function' && brokerAny.isReal?.()) {
                 try {
                   await brokerAny.persistRealClose(this.symbol, {
-                    closeReason: 'TIME_STOP_90M',
+                    closeReason: timeCloseReason,
                     fallbackExitPrice: makerCloseRes.precioEjecutado || marketTick.price,
                     fallbackExitFeeRate: 0.0002,
                   });
                 } catch (persistErr: any) {
-                  console.warn(`[EngineScheduler] Aviso al registrar cierre TIME_STOP_90M: ${persistErr.message || persistErr}`);
+                  console.warn(`[EngineScheduler] Aviso al registrar cierre ${timeCloseReason}: ${persistErr.message || persistErr}`);
                 }
               }
             }
@@ -514,10 +519,10 @@ export class EngineScheduler {
             await CooldownManager.getInstance().recordFullClosure({
               exchange: this.broker.exchangeId || 'kraken',
               symbol: this.symbol,
-              closeReason: 'TIME_STOP_90M',
+              closeReason: timeCloseReason,
               closedAt: Date.now()
             });
-            await this.logCycle('WARN', `[P3 TIME-STOP 90M] ${ladder.reason} Cooldown 15m iniciado.`);
+            await this.logCycle('WARN', `[${timeCloseTag}] ${ladder.reason} Cooldown 15m iniciado.`);
             positionClosedByLadder = true;
           } else if (ladder.action === 'PARTIAL_1R' || ladder.action === 'PARTIAL_2R') {
             const partialSize = ladder.partialContracts ?? 0;

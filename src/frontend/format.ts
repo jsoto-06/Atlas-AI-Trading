@@ -80,7 +80,8 @@ export function duration(from: unknown, to: unknown): string {
 export const CLOSE_REASON_LABEL: Record<string, string> = {
   TAKE_PROFIT: 'Take profit',
   STOP_LOSS: 'Stop loss',
-  TIME_STOP_90M: 'Time-stop 90 min',
+  TIME_STOP_90M: 'Time-stop (sin avance)',
+  MAX_HOLD_12H: 'Tope de duración',
   PARTIAL_CLOSE: 'Cierre parcial',
   SIGNAL_FLIP: 'Giro de señal',
   MANUAL_CLOSE: 'Cierre manual',

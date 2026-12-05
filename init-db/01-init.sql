@@ -180,6 +180,9 @@ ALTER TABLE IF EXISTS orders ADD COLUMN IF NOT EXISTS cohort_id TEXT DEFAULT 'PH
 ALTER TABLE IF EXISTS positions ADD COLUMN IF NOT EXISTS cohort_id TEXT DEFAULT 'PHASE_1_BASELINE' NOT NULL;
 ALTER TABLE IF EXISTS positions ADD COLUMN IF NOT EXISTS ladder_stage TEXT;
 ALTER TABLE IF EXISTS positions ADD COLUMN IF NOT EXISTS initial_stop_loss NUMERIC(20, 8);
+ALTER TABLE IF EXISTS positions ADD COLUMN IF NOT EXISTS highest_price_since_entry NUMERIC(20, 8);
+ALTER TABLE IF EXISTS positions ADD COLUMN IF NOT EXISTS lowest_price_since_entry NUMERIC(20, 8);
+ALTER TABLE IF EXISTS positions ADD COLUMN IF NOT EXISTS max_favorable_r NUMERIC(12, 6);
 
 CREATE INDEX IF NOT EXISTS supervisor_decisions_cohort_idx ON supervisor_decisions (cohort_id);
 CREATE INDEX IF NOT EXISTS trades_cohort_status_idx ON trades (cohort_id, status);

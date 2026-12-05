@@ -20,6 +20,18 @@ const MIGRATIONS: Array<{ id: string; statement: ReturnType<typeof sql> }> = [
     id: 'positions.initial_stop_loss',
     statement: sql`ALTER TABLE IF EXISTS positions ADD COLUMN IF NOT EXISTS initial_stop_loss NUMERIC(20, 8)`,
   },
+  {
+    id: 'positions.highest_price_since_entry',
+    statement: sql`ALTER TABLE IF EXISTS positions ADD COLUMN IF NOT EXISTS highest_price_since_entry NUMERIC(20, 8)`,
+  },
+  {
+    id: 'positions.lowest_price_since_entry',
+    statement: sql`ALTER TABLE IF EXISTS positions ADD COLUMN IF NOT EXISTS lowest_price_since_entry NUMERIC(20, 8)`,
+  },
+  {
+    id: 'positions.max_favorable_r',
+    statement: sql`ALTER TABLE IF EXISTS positions ADD COLUMN IF NOT EXISTS max_favorable_r NUMERIC(12, 6)`,
+  },
 ];
 
 export async function runRuntimeMigrations(): Promise<{ applied: string[]; failed: Array<{ id: string; error: string }> }> {
