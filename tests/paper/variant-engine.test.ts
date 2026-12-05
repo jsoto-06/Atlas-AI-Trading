@@ -138,28 +138,37 @@ describe('PAPER: salidas', () => {
   });
 });
 
-describe('PAPER: filtros de las variantes', () => {
-  it('C y D: solo señales entre 07:00 y 21:00 UTC', () => {
-    expect(inSession(Date.UTC(2026, 11, 5, 6, 59))).toBe(false);
+describe('PAPER: filtros de las variantes (todas operan 24 h)', () => {
+  const night: Features = { ...goodF, inSession: false };
+  it('ninguna variante filtra por horario', () => {
+    for (const id of ['A', 'B', 'C', 'D']) expect(passesVariant(rules(id), night).ok).toBe(true);
     expect(inSession(Date.UTC(2026, 11, 5, 7, 0))).toBe(true);
-    expect(inSession(Date.UTC(2026, 11, 5, 20, 59))).toBe(true);
     expect(inSession(Date.UTC(2026, 11, 5, 21, 0))).toBe(false);
-    expect(passesVariant(rules('C'), { ...goodF, inSession: false }).reason).toBe('FUERA_DE_SESION');
-    expect(passesVariant(rules('A'), { ...goodF, inSession: false }).ok).toBe(true);
   });
-  it('B y D: volumen relativo >= 1 y ATR% >= mediana', () => {
+  it('B: volumen relativo >= 1 y ATR% >= mediana', () => {
     expect(passesVariant(rules('B'), { ...goodF, relVol: 0.9 }).reason).toBe('VOLUMEN_RELATIVO_BAJO');
     expect(passesVariant(rules('B'), { ...goodF, atrPct: 0.2 }).reason).toBe('ATR_BAJO_MEDIANA');
     expect(passesVariant(rules('B'), { ...goodF, relVol: null }).reason).toBe('FILTRO_SIN_DATOS');
-    expect(passesVariant(rules('D'), { ...goodF, inSession: false }).ok).toBe(false);
-    expect(passesVariant(rules('D'), goodF).ok).toBe(true);
+    expect(passesVariant(rules('B'), goodF).ok).toBe(true);
+  });
+  it('C: solo el filtro de volumen', () => {
+    expect(passesVariant(rules('C'), { ...goodF, relVol: 0.9 }).reason).toBe('VOLUMEN_RELATIVO_BAJO');
+    expect(passesVariant(rules('C'), { ...goodF, atrPct: 0.01 }).ok).toBe(true);
+    expect(passesVariant(rules('C'), { ...goodF, atrPctMedian: null }).ok).toBe(true);
+  });
+  it('D: solo el filtro de volatilidad', () => {
+    expect(passesVariant(rules('D'), { ...goodF, atrPct: 0.2 }).reason).toBe('ATR_BAJO_MEDIANA');
+    expect(passesVariant(rules('D'), { ...goodF, relVol: 0.1 }).ok).toBe(true);
+    expect(passesVariant(rules('D'), { ...goodF, relVol: null }).ok).toBe(true);
+  });
+  it('A acepta cualquier señal', () => {
     expect(passesVariant(rules('A'), { relVol: 0.1, atrPct: 0.1, atrPctMedian: 1, inSession: false }).ok).toBe(true);
   });
   it('cada variante mantiene su propio estado', () => {
     const a = engine('A'), c = engine('C');
-    const night: Features = { ...goodF, inSession: false };
-    a.e.onSignal(shortSignal(), tick(42000, T0), night, T0);
-    c.e.onSignal(shortSignal(), tick(42000, T0), night, T0);
+    const lowVol: Features = { ...goodF, relVol: 0.5 };
+    a.e.onSignal(shortSignal(), tick(42000, T0), lowVol, T0);
+    c.e.onSignal(shortSignal(), tick(42000, T0), lowVol, T0);
     expect(a.e.state.pending).not.toBeNull();
     expect(c.e.state.pending).toBeNull();
   });

@@ -80,9 +80,12 @@ export function initialState(variant: VariantRules['id']): VariantState {
 
 export function passesVariant(rules: VariantRules, f: Features): { ok: boolean; reason: string } {
   if (rules.requireSession && !f.inSession) return { ok: false, reason: 'FUERA_DE_SESION' };
-  if (rules.requireVolumeAndAtr) {
-    if (f.relVol === null || f.atrPct === null || f.atrPctMedian === null) return { ok: false, reason: 'FILTRO_SIN_DATOS' };
+  if (rules.requireVolume) {
+    if (f.relVol === null) return { ok: false, reason: 'FILTRO_SIN_DATOS' };
     if (f.relVol < PAPER.relVolMin) return { ok: false, reason: 'VOLUMEN_RELATIVO_BAJO' };
+  }
+  if (rules.requireAtr) {
+    if (f.atrPct === null || f.atrPctMedian === null) return { ok: false, reason: 'FILTRO_SIN_DATOS' };
     if (f.atrPct < f.atrPctMedian) return { ok: false, reason: 'ATR_BAJO_MEDIANA' };
   }
   return { ok: true, reason: 'OK' };

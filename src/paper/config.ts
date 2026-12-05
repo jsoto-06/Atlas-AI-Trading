@@ -11,17 +11,20 @@ export type VariantId = 'A' | 'B' | 'C' | 'D';
 export interface VariantRules {
   id: VariantId;
   description: string;
-  /** Volumen relativo de la última vela de 15m cerrada >= 1 y ATR% >= mediana móvil de 30 días. */
-  requireVolumeAndAtr: boolean;
-  /** Señal recibida entre 07:00 y 21:00 UTC (las salidas se gestionan a cualquier hora). */
+  /** Volumen relativo de la última vela de 15m cerrada >= 1. */
+  requireVolume: boolean;
+  /** ATR% >= mediana móvil de 30 días. */
+  requireAtr: boolean;
+  /** Señal recibida entre 07:00 y 21:00 UTC. Ninguna variante actual lo usa: todas operan 24 h. */
   requireSession: boolean;
 }
 
 export const VARIANTS: readonly VariantRules[] = [
-  { id: 'A', description: 'Estrategia actual', requireVolumeAndAtr: false, requireSession: false },
-  { id: 'B', description: 'Volumen relativo >= 1 y ATR% >= mediana 30d', requireVolumeAndAtr: true, requireSession: false },
-  { id: 'C', description: 'Solo señales entre 07:00 y 21:00 UTC', requireVolumeAndAtr: false, requireSession: true },
-  { id: 'D', description: 'B + C', requireVolumeAndAtr: true, requireSession: true },
+  // Todas operan 24 h (decisión del usuario del 2026-12-05): C y D separan los dos filtros de B.
+  { id: 'A', description: 'Estrategia actual', requireVolume: false, requireAtr: false, requireSession: false },
+  { id: 'B', description: 'Volumen relativo >= 1 y ATR% >= mediana 30d', requireVolume: true, requireAtr: true, requireSession: false },
+  { id: 'C', description: 'Solo volumen relativo >= 1', requireVolume: true, requireAtr: false, requireSession: false },
+  { id: 'D', description: 'Solo ATR% >= mediana 30d', requireVolume: false, requireAtr: true, requireSession: false },
 ];
 
 export const PAPER = {
