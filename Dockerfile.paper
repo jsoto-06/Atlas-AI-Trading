@@ -1,0 +1,10 @@
+# Imagen PAPER de Atlas: solo contiene src/paper y el script de informe.
+# No incluye brokers, base de datos ni el motor real, así que no puede enviar órdenes aunque se quisiera.
+FROM node:22-alpine
+WORKDIR /app
+COPY package*.json ./
+RUN npm ci --ignore-scripts
+COPY src/paper ./src/paper
+COPY scripts/paper-report.ts ./scripts/paper-report.ts
+ENV NODE_ENV=production
+CMD ["npx", "tsx", "src/paper/main.ts"]

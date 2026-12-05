@@ -1,0 +1,23 @@
+# Experimento PAPER, totalmente separado del bot real (docker-compose.yml no se toca).
+#   docker compose -f docker-compose.paper.yml -p atlas_paper up -d --build
+services:
+  atlas_paper:
+    build:
+      context: .
+      dockerfile: Dockerfile.paper
+    container_name: atlas_paper
+    restart: unless-stopped
+    # Red del host solo para leer la telemetría local del bot real (127.0.0.1:3002).
+    network_mode: host
+    # Entorno propio: NO se carga el .env del bot real.
+    env_file: .env.paper
+    environment:
+      PAPER_DATA_DIR: /data
+    volumes:
+      - ./paper-data:/data
+    cpus: 0.5
+    mem_limit: 512m
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /root/.npm
